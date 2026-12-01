@@ -58,6 +58,8 @@ source ~/zephyrproject/.venv/bin/activate && cd ~/zephyrproject
 
 **First build, or after changing boards, adding or renaming files, or Kconfig changes** (pristine):
 
+`west` only works inside a workspace, so always run it from `~/zephyrproject`.
+
 ```bash
 west build -p -b chg_case -d ~/build $APP -- -DBOARD_ROOT=$APP
 ```
@@ -67,8 +69,6 @@ west build -p -b chg_case -d ~/build $APP -- -DBOARD_ROOT=$APP
 ```bash
 west build -d ~/build
 ```
-
-`west` only works inside a workspace, so always run it from `~/zephyrproject`.
 
 ## Flash
 
