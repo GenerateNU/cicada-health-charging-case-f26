@@ -6,4 +6,5 @@ project(blinky)
 
 # target_sources(app PRIVATE src/main.c)
 target_sources(app PRIVATE  src/main.c 
-                            src/led_fx/led_fx.c)
+                            src/led_fx/led_fx.c
+                            src/chg_pins/chg_pins.c)

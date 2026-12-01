@@ -1,186 +1,153 @@
-# Charging-case firmware (CHG_CASE, STM32G030)
+# Cicada charging-case firmware
 
-Zephyr application for the Cicada charging-case main board (CHG_CASE, MCU **U1 STM32G030F6P6**, 32 KB flash / 8 KB RAM). This is bench bring-up firmware for a research prototype. It is not production code and not a validated medical device. Say "UV cleaning", not "sterilization".
+Zephyr firmware for the Cicada charging-case main board (CHG_CASE, STM32G030F6P6, 32 KB flash / 8 KB RAM). This is bench bring-up code for a research prototype.
 
-For AI agents and a file map, start at [AGENTS.md](AGENTS.md). Board-specific notes are in [boards/cicada/chg_case/AGENTS.md](boards/cicada/chg_case/AGENTS.md).
+## Status
 
-## Status (bench, 2026-11-23)
-
-| Feature | Pins | State |
+| Feature | Pin | State |
 |---|---|---|
-| Boot + console | USART2 PA2/PA3 → J8, 115200 | ✅ working |
-| WS2812B status LEDs (`led_fx`: `bounce()`, `update_color()`) | SPI1 MOSI PA7 → U2 → J1 | ✅ working on a commercial WS2812 board. The hand-soldered UV_LID LEDs did not light (board-side issue, open) |
-| Charge output enable | PB0 `EFUSE_CHG_EN` → U6 | ✅ toggles 5 V on J5 pin 3 |
-| Charge current readout | PA12 `CHG_IMON` → ADC1 IN16 | ✅ reads, two-point calibrated (see Known issues) |
-| Lid Hall, device-present, eFuse/USB faults | PA0, PA1, PB3, PA4 | defined in devicetree, not used in code yet |
-| UV-C PWM, retainer UART (CHG_RX), USB-C CC sense | PA11, PB7, PA5/PA6 | not started |
+| Console (USART2 → J8, 115200) | PA2/PA3 | ✅ |
+| Status LEDs, 4× WS2812B (`led_fx`) | PA7 (SPI1 MOSI) | ✅ |
+| Charge enable (5 V on J5, `chg_pins`) | PB0 | ✅ |
+| Charge current (CHG_IMON, ADC, `chg_pins`) | PA12 | ✅ rough, see [Charge pins](#charge-pins-chg_pins) |
+| Lid Hall, device sense, faults | PA0, PA1, PB3, PA4 | in devicetree, not used yet |
+| UV-C PWM, retainer UART, USB-C CC | PA11, PB7, PA5/PA6 | not started |
 
-`src/chg_ctrl.c/.h` are empty stubs. The charge code currently lives in `main.c`.
+## Setup
 
-## The custom board is required
-
-Zephyr has no board definition for CHG_CASE, so this repo carries its own in [`boards/cicada/chg_case/`](boards/cicada/chg_case). **You must build with `-b chg_case` and point `BOARD_ROOT` at this folder** (see Build). It was started from Zephyr's `weact_stm32g030_core` (same chip), but its devicetree was rewritten for this PCB.
-
-Do **not** build for `weact_stm32g030_core` and flash it onto CHG_CASE. That board enables I2C2 with pull-ups on PA11 (= `UV_PWM`, turns on the UV drivers when the lid is closed), blinks PA4 (= `USB_FLT_N`), and drives PA1/PA6/PB6, which are wired to other nets here.
-
-What `chg_case.dts` customizes, and why:
-
-| Block | What | Why |
-|---|---|---|
-| `chosen` | console and shell on `&usart2` | J8 is wired to PA2/PA3, so USART2 (the WeAct board uses USART1) |
-| `zephyr,user` | named GPIOs (`lid-hall`, `dev-sense`, `usb-flt`, `chg-en`, `chg-flt`) + `io-channels = <&adc1 16>` | app code finds pins by name, no hard-coded pin numbers |
-| `&spi1` | MOSI only (`spi1_mosi_pa7`), `duplex = <SPI_HALF_DUPLEX>` | WS2812 data. Full-duplex hangs forever without an SCK pin. Half-duplex TX needs no SCK, which keeps PA1 free for DEV_SENSE |
-| `&adc1` | PA12, channel 16, `vref-mv = 3300` | CHG_IMON. Clock settings copied from Zephyr 4.3's `nucleo_g071rb` |
-| clocks | HSI 16 MHz → PLL → 64 MHz, LSE on | no main crystal; Y1 is 32.768 kHz (PC14/PC15) |
-| removed | WeAct `leds`, `&i2c2`, `&usart1`, full `&spi1` | their pins are CHG_CASE nets |
-
-## Requirements
-
-- A Zephyr **v4.3.2** west workspace, e.g. `~/zephyrproject`, with `west` in its `.venv`
-- Zephyr SDK **0.17.4** (toolchain)
-- OpenOCD: `brew install openocd`. STM32CubeProgrammer is not needed; pass `--runner openocd`
-- An ST-Link on **J6** (SWD), and a serial port on **J8**: a USB-UART adapter, or the ST-Link V2-1's own serial port
-- Serial monitor: `brew install tio` (optional)
-
-Keep the workspace and the build folder **outside Google Drive**. This app folder works from Drive, but Drive can corrupt a `.git` folder, so move the repo out before sharing it.
-
-## Build
-
-Set the app path (wherever this folder is), then enter the workspace:
+This repo is a west manifest (Zephyr **v4.3.0**, see `west.yml`). Get the Zephyr SDK first, then:
 
 ```bash
-export APP=/path/to/charging-case-firmware
+west init -m https://github.com/GenerateNU/cicada-health-charging-case-f26 cicada-ws
 ```
 
 ```bash
-source ~/zephyrproject/.venv/bin/activate && cd ~/zephyrproject
+cd cicada-ws && west update && west zephyr-export && pip install -r zephyr/scripts/requirements.txt
 ```
 
-**First build, or after changing boards, adding or renaming files, or Kconfig changes** (pristine):
+You also need OpenOCD (`brew install openocd`), an ST-Link on J6, and a serial adapter on J8.
 
-`west` only works inside a workspace, so always run it from `~/zephyrproject`.
+## Build, flash, monitor
+
+Run these from the workspace (`cicada-ws`). `APP` is this repo's `app/` folder.
 
 ```bash
-west build -p -b chg_case -d ~/build $APP -- -DBOARD_ROOT=$APP
+export APP=$PWD/cicada-health-charging-case-f26/app
 ```
 
-**Everyday rebuild** (board, app path and BOARD_ROOT are remembered in `~/build`):
+First build. Repeat it after changing the board, Kconfig or source file list:
 
 ```bash
-west build -d ~/build
+west build -p -b chg_case -d build $APP -- -DBOARD_ROOT=$APP
 ```
 
-## Flash
-
-`west flash` rebuilds first, so after editing code this one command is enough:
+Flash. This also rebuilds, so it's all you need after editing code:
 
 ```bash
-west flash -d ~/build --runner openocd
+west flash -d build --runner openocd
 ```
 
-Read back and compare with the build (no flashing):
-
-```bash
-west flash -d ~/build --runner openocd --verify-only
-```
-
-Success is `wrote N bytes …` with no `Error:` lines. `Target voltage … may be too low` and `Unable to match requested speed` are harmless with this ST-Link.
-
-## Serial console (J8, 115200)
-
-Find the port (plug the adapter in and run it again to see which entry is new):
-
-```bash
-tio --list
-```
+Serial console:
 
 ```bash
 tio -b 115200 /dev/cu.usbserial-XXXX
 ```
 
-Quit with `Ctrl-T q`. Without tio, this works from any shell, including ones with no PTY:
+Debug with GDB (`break`, `continue`, `finish`, `bt`):
 
 ```bash
-(stty 115200 raw; cat) < /dev/cu.usbserial-XXXX
+west debug -d build --runner openocd
 ```
 
-Use `/dev/cu.*`, not `/dev/tty.*`, on macOS. Reset the board to see `*** Booting Zephyr OS build v4.3.2 ***`.
+## Charge pins (`chg_pins`)
 
-## Debug (GDB over the ST-Link)
+`src/chg_pins/` drives the 5 V charge output to the retainer pogo pins (J5 pin 3) and reads its current. The output goes through **U6 TPS259631**, an eFuse. It switches and protects the output, but doesn't regulate it, so the charge pins sit at the 5 V rail minus a small drop.
 
-```bash
-west debug -d ~/build --runner openocd
-```
+### API (`chg_pins.h`)
 
-Useful GDB commands:
-
-```
-break main                      stop at main()
-break ws2812_strip_update_rgb   stop in a driver function
-continue                        run to the next breakpoint
-finish                          run to the end of this function, print its return value
-bt                              where am I (after Ctrl-C if it hangs)
-x/3xw 0x40013000                SPI1 CR1, CR2, SR
-x/xw 0x50000000                 GPIOA MODER (PA1 = bits 3:2; 10 = alternate function)
-```
-
-Use `continue` + `finish` to get past driver calls. `next` over a driver call steps hundreds of instructions.
-
-Map a crash or PC address to a function:
-
-```bash
-~/zephyr-sdk-0.17.4/arm-zephyr-eabi/bin/arm-zephyr-eabi-addr2line -f -e ~/build/zephyr/zephyr.elf 0x080034f4
-```
-
-## Inspect the build
-
-| File / command | Shows |
+| Function | What it does |
 |---|---|
-| `~/build/zephyr/zephyr.dts` | the merged devicetree. Read it, never edit it |
-| `~/build/zephyr/.config` | the final Kconfig |
-| `~/build/zephyr/include/generated/zephyr/devicetree_generated.h` | the `DT_N_…` macros the C code uses |
-| `west build -d ~/build -t rom_report` | flash use by file and function |
-| `west build -d ~/build -t ram_report` | RAM use |
+| `chg_init()` | Sets up `EFUSE_CHG_EN` and the ADC. Returns 0 on success. The output starts **off**. |
+| `chg_set(on)` / `chg_is_on()` | Turns the 5 V on J5 pin 3 on or off, and reports the current state |
+| `chg_imon_raw100()` | Averages 1000 ADC reads of CHG_IMON. Returns hundredths of a count, or <0 on error. Blocks for tens of ms. |
+| `chg_imon_mv(raw100)` | Converts the reading to mV at PA12 |
+| `chg_imon_ua(raw100)` | Converts the reading to calibrated µA. Returns 0 while the output is off or below the offset floor. |
 
-Flash is at about 77% (25 KB). `ease_spring()` pulls in soft-float `expf`/`cosf` (~5 KB) when it's used.
+```c
+chg_init();
+chg_set(true);
+int32_t raw100 = chg_imon_raw100();
+int32_t ua = chg_imon_ua(raw100);
+```
 
-## Hardware hookup
+### Current sense only works while charging is enabled
 
-| Connector | Pins | To |
+U6's current monitor is only powered while `EFUSE_CHG_EN` is high. With the output off, CHG_IMON reads about 1–2 counts no matter what is connected, so the reading means nothing. Check `chg_is_on()` before trusting it.
+
+### Specifications
+
+| Item | Value |
+|---|---|
+| Enable pin | PB0 `EFUSE_CHG_EN`, active high. Goes through R14 1 kΩ. R16 100 kΩ pulls it down, so the output stays off during reset and before `chg_init()`. |
+| Fault pin | PB3 `CHG_FLT_N`, low = fault. In devicetree, not handled in code yet. |
+| Current-sense pin | PA12 = ADC1 IN16, 12-bit, 3.3 V reference. One count ≈ 0.81 mV. |
+| Sense resistor | R18 3.83 kΩ on U6's ILM pin. It sets both the current limit and the CHG_IMON voltage. |
+| IMON specified range (TPS259631 datasheet) | 0.125–2 A. Everything this board has been tested at so far is below that. |
+| Averaging | 1000 ADC reads per `chg_imon_raw100()` call |
+| Resolution | ≈0.33 mA per count |
+| Zero floor | Below 11 counts reads as 0 mA. Enabled with J5 floating, the offset alone reads 9–10 counts. |
+
+### Calibration (bench, 2026-11-30)
+
+Measured with a meter in series with a resistive load on J5. LED state during each point was not recorded, so re-check with LEDs off.
+
+| Condition | Meter | Raw counts |
 |---|---|---|
-| J9 | USB-C breakout | power (5 V in) |
-| J6 | 1 3V3, 2 SWCLK, 3 GND, 4 SWDIO, 5 NRST | ST-Link. Leave 3V3 unconnected on a clone. NRST is needed (`reset_config srst_only`) |
-| J8 | 1 DBG_TX, 2 DBG_RX, 3 GND | serial adapter, TX/RX crossed |
-| J1 | 1 GND, 2 LED data (5 V), 3 5V | WS2812 board |
-| J5 | 1 CHG_RX, 2 GND, 3 charge 5V | retainer pogo pins |
-| J3 / J7 | UV string A / B | keep **unplugged** during bring-up |
+| Output disabled | n/a | 1–2 |
+| Enabled, J5 floating | 0 mA | 9–10 |
+| Enabled, load | 5.00 mA | 11 |
+| Enabled, load | 7.25–7.5 mA | 14–15 |
+| Enabled, load | 96–100 mA | 291–302 |
 
-`chg_set(true)` puts 5 V on the exposed pogo pins. Never power UV-C with the lid open or look at it.
+`chg_imon_ua()` uses a straight line through 5 mA (raw 11) and 98 mA (raw 297). That reads about 1.2 mA low at 7.4 mA, because the response bends near zero where the offset dominates. An earlier fit through only the two low points read about 2× high at 98 mA. To recalibrate, edit `CAL_*` in `chg_pins.c`.
 
-## Known issues and findings
+### Measurement notes
 
-- **SPI1 needs half-duplex.** In full-duplex mode, the STM32 SPI driver waits for RXNE after each byte. RXNE never sets without an SCK pin, so `led_strip_update_rgb()` hangs (`spi_ll_stm32.c` line 401). `duplex = <SPI_HALF_DUPLEX>` fixes this with no driver change. The `led_fx.c` header comment about SCK on PA1 is out of date.
-- **CHG_IMON is only good above ~100 mA.** The TPS259631 current monitor is specified from 0.125 A to 2 A. Expected 2.51 mV/mA (656 µA/A × R18 3.83 kΩ). Current limit ≈ 247 mA ≈ 620 mV. Readings under 5 mA are clamped to 0. Use CHG_RX, not IMON, for "charge complete".
-- **LED current shifts the IMON reading.** WS2812 return current through CHG_CASE ground moved the ADC reading by ~25 mV, because the ADC is referenced to VSS (pin 5), not to R18's ground. The code turns the LEDs off for 5 ms before sampling. With the LEDs off, the no-load zero is ~7 mV.
-- **Recalibrate `CAL_*` in `main.c`.** The current points (7.43 mA → 30 mV, 15.32 mA → 45 mV) were probably taken with the LEDs lit. Redo them with LEDs off, and add a ~50 mA point (100 Ω, ½ W across J5-3/J5-2).
-- **WS2812s keep their last color across MCU resets and reflashes.** Turn them off explicitly, or earlier frames will skew measurements.
-- **Shared package pins.** Pin 15 = PB0/PB1/PB2/PA8, pin 20 = PB3–PB6, pin 1 = PB7/PB8. Use only the listed port, and never drive two ports of one pin.
-- **CHG_FLT_N has no external pull-up** on the schematic, so the `GPIO_PULL_UP` in the devicetree is required.
-- Next board revision: route R18 ground straight to MCU VSS, return LED current separately, and add 10–100 nF on PA12.
+- **LEDs shift the reading.** WS2812 current returns through the shared `CHG_GND`, moving CHG_IMON by about 25 mV (about 31 counts, or about 10 mA on this calibration). Turn the LEDs off while sampling.
+- **LEDs also change the real load current slightly.** The LEDs and the charge output share the 5 V rail after U7, so turning LEDs on sags the rail. On a resistive bench load that changed the meter reading by about 0.2 mA. A constant-current charger like the retainer's nPM1304 is barely affected.
+- **Below about 5 mA, IMON can't tell a small load from no load.** Treat it as a presence/overload indicator there, not a meter.
+
+## Pitfalls
+
+- **Use the `chg_case` board, with `BOARD_ROOT`.** It lives in `app/boards/chg_case/`. Never flash a `weact_stm32g030_core` build onto this board: it drives PA11 (UV_PWM) and other CHG_CASE nets.
+- **SPI1 must stay half-duplex** (`duplex = <SPI_HALF_DUPLEX>` in `chg_case.dts`). In full-duplex it hangs waiting for RX, because there is no SCK pin.
+- **CHG_IMON only works while charging is enabled, and is rough below 125 mA.** See [Charge pins](#charge-pins-chg_pins).
+- **WS2812s keep their last color through resets and reflashes.** Turn them off explicitly.
+- **Some package pins are shared** (pin 15 = PB0/PB1/PB2/PA8, pin 20 = PB3–PB6, pin 1 = PB7/PB8). Configure only one port per pin.
+- **Keep the UV strings (J3/J7) unplugged during bring-up.** `chg_set(true)` puts 5 V on the exposed pogo pins.
+
+## To-do
+
+- [ ] Lid Hall interlock (PA0) plus UV-C PWM (PA11, TIM1_CH4) with a cleaning timer
+- [ ] Only enable charging when DEV_SENSE (PA1) sees the retainer
+- [ ] Handle CHG_FLT_N (PB3) and USB_FLT_N (PA4) faults
+- [ ] Retainer status over CHG_RX (USART1 RX, PB7), for "charge complete"
+- [ ] USB-C CC1/CC2 sense on the ADC (PA5/PA6)
+- [ ] Add a ~30–50 mA point to the `CAL_*` calibration in `chg_pins.c`, ideally at the retainer's real charge current
+- [ ] Run LED effects in their own thread (`bounce()` blocks)
+- [ ] Add `BOARD_ROOT` to `app/CMakeLists.txt` so `-DBOARD_ROOT` isn't needed, and rename `project(blinky)`
+- [ ] `board.cmake`: make OpenOCD the default runner and set the J-Link device to `STM32G030F6`
 
 ## Layout
 
 ```
-charging-case-firmware/
-├── AGENTS.md                  map for AI agents
-├── README.md                  this file
-├── CMakeLists.txt             app sources (list every .c here)
-├── prj.conf                   app Kconfig: GPIO, LED_STRIP, ADC
-├── boards/cicada/chg_case/    the custom CHG_CASE board (required)
+west.yml                 manifest (Zephyr v4.3.0 + hal_stm32)
+app/
+├── CMakeLists.txt       list every .c file here
+├── prj.conf             GPIO, LED_STRIP, ADC
+├── boards/chg_case/     custom board: devicetree, Kconfig, flash runners
 └── src/
-    ├── main.c                 charge enable + CHG_IMON readout + LED demo loop
-    ├── led_fx.c/.h            WS2812 effects: bounce(), update_color(), easing curves
-    └── chg_ctrl.c/.h          empty stubs (charge module, to be filled)
+    ├── main.c           bench loop: charge on, print CHG_IMON
+    ├── chg_pins/        charge output (J5) enable + CHG_IMON current sense
+    └── led_fx/          WS2812 effects: bounce(), update_color()
 ```
-
-`README.rst` and `sample.yaml` are leftovers from Zephyr's blinky sample and can be deleted.
