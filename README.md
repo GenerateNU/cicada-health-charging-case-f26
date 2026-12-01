@@ -59,6 +59,38 @@ Debug with GDB (`break`, `continue`, `finish`, `bt`):
 west debug -d build --runner openocd
 ```
 
+## Bench tests (`main.c`)
+
+`main()` runs one of two test functions. Uncomment the one you want in `main()`, then flash.
+
+| Test | What it does | Flash used |
+|---|---|---|
+| `test_charge()` | Turns the LEDs off, then switches the charge output on and off every second, printing CHG_IMON each time. Off should read about raw 1–2 and 0 mA; on should read the load current. | ~24.8 KB (76%) |
+| `test_leds()` | Charge output stays off. Runs `bounce()` (default, then spring), `battery_show()` at 0–100%, then `battery_charging()` at 10/30/60/90%, and repeats. Prints the name of each step. | ~30.0 KB (92%) |
+
+The spring easing in `test_leds()` costs about 5 KB of soft-float code. Drop that line first if flash runs out.
+
+## Status LEDs (`led_fx`)
+
+`src/led_fx/` drives the 4 WS2812Bs on the UV_LID board (D1–D4). Colors are `struct led_rgb`. To write one as hex, use `LED_HEX(0xRRGGBB)`.
+
+| Function | What it does |
+|---|---|
+| `led_fx_init()` | Checks the strip is ready. Returns 0 on success. |
+| `update_color(colors)` | Sends one color per LED |
+| `bounce(...)` | A glow travels to the far end and back. Blocks for 2 × `.ms`. Options: `.color`, `.ease` (`ease_linear`, `ease_in_out`, `ease_spring`), `.ms`. |
+| `battery_show(pct, color)` | Static battery gauge: 0% = no LEDs, 1–25% = 1, 26–50% = 2, 51–75% = 3, 76–100% = 4 |
+| `battery_charging(pct, color)` | One charging cycle, about 3 s, blocking: the current level stays solid, the rest fill in with an eased front, hold at full, then fade back. Call it in a loop. At 76% or more, all four LEDs stay on. |
+
+```c
+battery_show(60, LED_HEX(0x00FF00));
+while (1) {
+	battery_charging(pct, LED_HEX(0xFF7800));
+}
+```
+
+Charging animation timing is set by `CHG_FILL_MS`, `CHG_HOLD_MS` and `CHG_FADE_MS` in `led_fx.c`. Brightness is squared so fades look even. To turn all LEDs off, call `battery_show(0, LED_HEX(0))`.
+
 ## Charge pins (`chg_pins`)
 
 `src/chg_pins/` drives the 5 V charge output to the retainer pogo pins (J5 pin 3) and reads its current. The output goes through **U6 TPS259631**, an eFuse. It switches and protects the output, but doesn't regulate it, so the charge pins sit at the 5 V rail minus a small drop.
@@ -134,7 +166,7 @@ Measured with a meter in series with a resistive load on J5. LED state during ea
 - [ ] Retainer status over CHG_RX (USART1 RX, PB7), for "charge complete"
 - [ ] USB-C CC1/CC2 sense on the ADC (PA5/PA6)
 - [ ] Add a ~30–50 mA point to the `CAL_*` calibration in `chg_pins.c`, ideally at the retainer's real charge current
-- [ ] Run LED effects in their own thread (`bounce()` blocks)
+- [ ] Run LED effects in their own thread (`bounce()` and `battery_charging()` block)
 - [ ] Add `BOARD_ROOT` to `app/CMakeLists.txt` so `-DBOARD_ROOT` isn't needed, and rename `project(blinky)`
 - [ ] `board.cmake`: make OpenOCD the default runner and set the J-Link device to `STM32G030F6`
 
@@ -147,7 +179,7 @@ app/
 ├── prj.conf             GPIO, LED_STRIP, ADC
 ├── boards/chg_case/     custom board: devicetree, Kconfig, flash runners
 └── src/
-    ├── main.c           bench loop: charge on, print CHG_IMON
+    ├── main.c           bench tests: test_charge(), test_leds()
     ├── chg_pins/        charge output (J5) enable + CHG_IMON current sense
-    └── led_fx/          WS2812 effects: bounce(), update_color()
+    └── led_fx/          WS2812 effects: bounce(), update_color(), battery_show(), battery_charging()
 ```
