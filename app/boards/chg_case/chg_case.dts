@@ -21,12 +21,14 @@
 	};
 
 	zephyr,user{
-		lid-hall-gpios = <&gpioa 0 GPIO_ACTIVE_HIGH>; // PIN 7, LID_HALL_N (0V = closed)
+		lid-hall-gpios = <&gpioa 0 GPIO_ACTIVE_LOW>; // PIN 7, LID_HALL_N (0V = closed, so active = closed)
 		dev-sense-gpios = <&gpioa 1 GPIO_ACTIVE_HIGH>; // PIN 8, DEV_SENSE_N (0V = device present)
 		usb-flt-gpios = <&gpioa 4 GPIO_ACTIVE_HIGH>; // PIN 9, USB_FLT_N (0V = fault)
 		chg-en-gpios = <&gpiob 0 GPIO_ACTIVE_HIGH>; // PIN 15, EFUSE_CHG_EN (0V = disabled)
 		chg-flt-gpios = <&gpiob 3 (GPIO_ACTIVE_HIGH | GPIO_PULL_UP)>; // PIN 20, EFUSE_CHG_FLT (0V = fault)
-		io-channels = <&adc1 16>;                                       // PIN 17, PA12 = CHG_IMON
+		/* CHG_IMON must stay first: chg_pins reads entry 0 */
+		io-channels = <&adc1 16>, <&adc1 5>, <&adc1 6>;  // PA12 CHG_IMON (pin 17), PA5 CC1 (12), PA6 CC2 (13)
+		io-channel-names = "imon", "cc1", "cc2";
 	};
 };
 
@@ -34,7 +36,7 @@
 	clocks = <&rcc STM32_CLOCK(APB1_2, 20)>,
 		 <&rcc STM32_SRC_SYSCLK ADC_SEL(0)>;
 	clock-names = "adcx", "adc_ker";
-	pinctrl-0 = <&adc1_in16_pa12>;
+	pinctrl-0 = <&adc1_in16_pa12 &adc1_in5_pa5 &adc1_in6_pa6>;
 	pinctrl-names = "default";
 	st,adc-clock-source = "ASYNC";
 	st,adc-prescaler = <4>;
@@ -45,6 +47,22 @@
 
 	channel@10 {                       /* @10 hex = channel 16 */
 		reg = <16>;
+		zephyr,gain = "ADC_GAIN_1";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,resolution = <12>;
+	};
+
+	channel@5 {                        /* CC1_SENSE, PA5 */
+		reg = <5>;
+		zephyr,gain = "ADC_GAIN_1";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,resolution = <12>;
+	};
+
+	channel@6 {                        /* CC2_SENSE, PA6 */
+		reg = <6>;
 		zephyr,gain = "ADC_GAIN_1";
 		zephyr,reference = "ADC_REF_INTERNAL";
 		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;

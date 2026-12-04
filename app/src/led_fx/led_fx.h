@@ -5,39 +5,50 @@
 #define STRIP_NODE DT_NODELABEL(led_strip)
 #define NUM_LEDS   DT_PROP(STRIP_NODE, chain_length)
 
-float ease_linear(float u);
-float ease_in_out(float u);
-float ease_spring(float u);
-
-struct bounce_cfg {
-	struct led_rgb color;      /* default: white (200) */
-	float (*ease)(float u);    /* default: ease_in_out */
-	uint16_t ms;               /* one-way trip time, default: 1000 */
-};
-
+/* ---- 1. Setup ------------------------------------------------------------------------ */
 
 int led_fx_init(void); // called once, 0 -> ok
 
-void bounce_run(struct bounce_cfg c);
+/* ---- 2. Colors ----------------------------------------------------------------------- */
 
-void update_color(struct led_rgb colors[static NUM_LEDS]);
+/* 0xRRGGBB → struct led_rgb, e.g. LED_HEX(0xFF7800). LED_HEX(0) = off. */
+#define LED_HEX(h) ((struct led_rgb){ .r = ((h) >> 16) & 0xFF, .g = ((h) >> 8) & 0xFF, .b = (h) & 0xFF })
 
-/* Battery gauge: pct 0–100 → 0–4 LEDs (1–25 % = 1, 26–50 % = 2, 51–75 % = 3, 76–100 % = 4). */
-void battery_show(int pct, struct led_rgb color);       // static, one 8 ms frame
+/* ---- 3. Battery status (main UI) ----------------------------------------------------- */
+
+/* Battery gauge: pct 0–100 → 0–4 LEDs (1–25 % = 1, 26–50 % = 2, 51–75 % = 3, 76–100 % = 4).
+ * Static, one 8 ms frame. battery_show(0, LED_HEX(0)) turns all LEDs off. */
+void battery_show(int pct, struct led_rgb color);
 
 /* One charging cycle (~3 s, blocking): the current level stays solid while the rest fill in
  * with an eased front, hold at full, then fade back. Call in a loop; already full → steady. */
 void battery_charging(int pct, struct led_rgb color);
 
-/* 0xRRGGBB → struct led_rgb, e.g. LED_HEX(0xFF7800) */
-#define LED_HEX(h) ((struct led_rgb){ .r = ((h) >> 16) & 0xFF, .g = ((h) >> 8) & 0xFF, .b = (h) & 0xFF })
-
 /* battery_show(60, LED_HEX(0x00FF00));
  * while (1) battery_charging(pct, LED_HEX(0xFF7800)); */
 
+/* ---- 4. Raw control ------------------------------------------------------------------ */
 
+void update_color(struct led_rgb colors[static NUM_LEDS]);   // one color per LED, sent as-is
 
+/* ---- 5. Animation: bounce ------------------------------------------------------------ */
 
+struct bounce_cfg {
+	struct led_rgb color;           /* default: white (200) */
+	const struct led_rgb *colors;   /* optional: one color per LED (NUM_LEDS entries), replaces .color */
+	float (*ease)(float u);         /* default: ease_in_out */
+	uint16_t ms;                    /* one-way trip time, default: 1000 */
+};
 
-/* bounce();  bounce(.ease = ease_spring, .color = { .b = 255 }, .ms = 600); */
+void bounce_run(struct bounce_cfg c);   // blocking, 2 × .ms; call through bounce(...)
+
+/* bounce();  bounce(.ease = ease_spring, .color = { .b = 255 }, .ms = 600);
+ * per-LED colors: bounce(.colors = (const struct led_rgb[NUM_LEDS]){
+ *         LED_HEX(0xFF0000), LED_HEX(0xFFFF00), LED_HEX(0x00FF00), LED_HEX(0x0000FF) }); */
 #define bounce(...) bounce_run((struct bounce_cfg){ __VA_ARGS__ })
+
+/* Motion curves for .ease: u = trip progress 0..1 → position 0..1 (spring overshoots).
+ * ease_spring pulls in ~5 KB of soft-float math. */
+float ease_linear(float u);
+float ease_in_out(float u);
+float ease_spring(float u);

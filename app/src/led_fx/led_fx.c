@@ -58,10 +58,12 @@ void bounce_run(struct bounce_cfg c)
 				int d = abs(i * SUB - pos);                       /* distance to glow center */
 				int b = d >= WIDTH ? 0 : 255 * (WIDTH - d) * (WIDTH - d) / (WIDTH * WIDTH);   /* squared falloff */
 
+				struct led_rgb col = c.colors ? c.colors[i] : c.color;   /* per-LED or one color */
+
 				pixels[i] = (struct led_rgb){
-					.r = c.color.r * b / 255,
-					.g = c.color.g * b / 255,
-					.b = c.color.b * b / 255,
+					.r = col.r * b / 255,
+					.g = col.g * b / 255,
+					.b = col.b * b / 255,
 				};
 			}
 			led_strip_update_rgb(strip, pixels, NUM_LEDS);

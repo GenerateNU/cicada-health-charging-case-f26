@@ -1,6 +1,8 @@
 #include <zephyr/kernel.h>
 #include "led_fx/led_fx.h"
 #include "chg_pins/chg_pins.h"
+#include "lid_sense/lid_sense.h"
+#include "usbc_sense/usbc_sense.h"
 
 /* Bench test: toggle the charge output each second and print CHG_IMON in both states.
  * Expect raw ~1–2 / 0 mA while off, and the load current while on. LEDs stay off,
@@ -32,22 +34,40 @@ static __unused void test_leds(void)
 
 	while (1) {
 		printk("bounce: default, then spring\n");
-		bounce();
-		bounce(.ease = ease_spring, .color = LED_HEX(0x0040FF), .ms = 2000);
+	// bounce();
+		// bounce(.ease = ease_spring, .color = LED_HEX(0x0040FF), .ms = 2000);
 
-		for (size_t i = 0; i < ARRAY_SIZE(levels); i++) {
-			printk("battery_show %d%%\n", levels[i]);
-			battery_show(levels[i], LED_HEX(0x00FF00));
-			k_msleep(1000);
-		}
+		// for (size_t i = 0; i < ARRAY_SIZE(levels); i++) {
+			// printk("battery_show %d%%\n", levels[i]);
+			// battery_show(levels[i], LED_HEX(0x00FF00));
+			// k_msleep(1000);
+		// }
 
-		for (size_t i = 1; i < ARRAY_SIZE(levels) - 1; i++) {
-			printk("battery_charging %d%%\n", levels[i]);
-			for (int n = 0; n < 2; n++) {
-				battery_charging(levels[i], LED_HEX(0xFF7800));
-			}
-		}
+		// for (size_t i = 1; i < ARRAY_SIZE(levels) - 1; i++) {
+			// printk("battery_charging %d%%\n", levels[i]);
+			// for (int n = 0; n < 100; n++) {
+				battery_charging(levels[2], LED_HEX(0xFF7800));
+			// }
+		// }
 	}
+}
+
+
+/*
+ * Called automatically by lid_sense every time the lid opens or closes (we never call it).
+ * It runs in the system workqueue a moment after the interrupt, so it's safe to call other
+ * drivers here. Keep it short: no bounce()/battery_charging(), they block for seconds.
+ */
+static void on_lid(bool closed)
+{
+	printk("lid %s\n", closed ? "CLOSED" : "OPEN");
+	if (closed) {
+		battery_show(100, LED_HEX(0x00ff88)); //blue
+	}
+	else{
+		battery_show(100, LED_HEX(0xff0000));
+	}
+	/* lid opened → this is where UV / charging would be stopped */
 }
 
 int main(void)
@@ -56,10 +76,34 @@ int main(void)
 		printk("charge pins not ready\n");
 		return 0;
 	}
+	
+	chg_set(false);
+
 	if (led_fx_init()) {
 		printk("strip not ready\n");
 		return 0;
 	}
+	// battery_show(50, LED_HEX(0xAA4A44));
+	/* Set up the lid sensor and hand it on_lid. From here on, every lid change calls on_lid
+	 * by itself through the PA0 interrupt, even after main() returns. */
+	if (lid_init(on_lid)) {
+		printk("lid sense not ready\n");
+		return 0;
+	}
+	
+	if(lid_is_closed()) {
+		battery_show(100, LED_HEX(0x00ff88));
+	}else{
+		battery_show(100, LED_HEX(0xff0000));
+
+	}
+
+	if (usbc_init()){
+		printk("USB-C sense not ready\n");
+		return 0;
+	}
+	printk("USB-C max current: %d mA\n", usbc_max_ma());
+
 
 	/* pick one */
 	// test_charge();
