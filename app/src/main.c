@@ -1,92 +1,288 @@
 #include <zephyr/kernel.h>
-#include <zephyr/drivers/gpio.h>
-#include <zephyr/drivers/adc.h>
-#include "led_fx/led_fx.h"
+#include <string.h>
+#include "states.h"
 
-/* CHG_IMON (PA12): first entry of io-channels in zephyr,user */
-static const struct adc_dt_spec imon = ADC_DT_SPEC_GET(DT_PATH(zephyr_user));
+#define STATE_STACK_SIZE    1024
+#define STATE_PRIORITY      3
+#define UART_STACK_SIZE     768
+#define UART_PRIORITY       4
 
-#define IMON_SAMPLES 16   /* average to smooth the ±1 mV (≈0.5 mA) flicker */
+#define WEARABLE_FRAME_MAX  16
 
-static int32_t imon_mv(void)
+#define LID_DEBOUNCE_MS         50
+#define CONNECT_TIMEOUT_S       60
+#define UV_CLEAN_TIME_S         120
+#define ERROR_TIMEOUT_MIN       10  
+
+/* Event Queue */
+K_MSGQ_DEFINE(event_queue, sizeof(system_event_t), 16, 4);
+
+void post_event(system_event_t evt)
 {
-	int16_t raw;
-	struct adc_sequence seq = { .buffer = &raw, .buffer_size = sizeof(raw) };
-	int32_t sum = 0;
-
-	adc_sequence_init_dt(&imon, &seq);
-	for (int i = 0; i < IMON_SAMPLES; i++) {
-		if (adc_read_dt(&imon, &seq)) {
-			return -1;
-		}
-		sum += raw;
-	}
-	int32_t mv = sum / IMON_SAMPLES;
-
-	adc_raw_to_millivolts_dt(&imon, &mv);
-	return mv;
+    if (k_msgq_put(&event_queue, &evt, K_NO_WAIT) != 0) {
+        printk("EVT: queue full, dropped event %d\n", evt);
+    }
 }
 
-/* Bench two-point calibration (meter in series with a J5 load), CHG_CASE board 2026-11-23:
- *   7.43 mA → 30 mV,  15.32 mA → 45 mV   (≈0.53 mA/mV, zero ≈ 16 mV)
- * ponytail: linear fit from two low-current points; TPS259631 IMON is only specified
- * 0.125–2 A, so re-calibrate with a higher load before trusting readings above ~20 mA. */
-#define CAL_MV1  30
-#define CAL_UA1  7430
-#define CAL_MV2  45
-#define CAL_UA2  15320
+static void uv_timer_expiry(struct k_timer *t)      { post_event(EVT_CLEAN_DONE); }
+static void connect_timer_expiry(struct k_timer *t) { post_event(EVT_CHARGE_NOT_STARTED); }
 
-static int32_t imon_ua(int32_t mv)
+K_TIMER_DEFINE(uv_timer, uv_timer_expiry, NULL);
+K_TIMER_DEFINE(connect_timer, connect_timer_expiry, NULL);
+
+/* Lid switch */
+static void lid_debounce_handler(struct k_work *work)
 {
-	int32_t ua = CAL_UA1 + (mv - CAL_MV1) * (CAL_UA2 - CAL_UA1) / (CAL_MV2 - CAL_MV1);
-
-	return ua < 5000 ? 0 : ua;           /* < 5 mA is IMON offset/noise (out of spec) → 0 */
+    post_event(lid_is_closed() ? EVT_LID_CLOSED : EVT_LID_OPENED);
 }
+K_WORK_DELAYABLE_DEFINE(lid_debounce_work, lid_debounce_handler);
 
-static const struct gpio_dt_spec chg_en = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), chg_en_gpios);
-
-int chg_init(void){
-	if(!gpio_is_ready_dt(&chg_en)) {
-		return -ENODEV;
-	}
-	return gpio_pin_configure_dt(&chg_en, GPIO_OUTPUT_INACTIVE);
-}
-
-void chg_set(bool on)
+void lid_isr(void)
 {
-	gpio_pin_set_dt(&chg_en, on);
+    if (!lid_is_closed()) {
+        uv_set(false);
+    }
+    k_work_reschedule(&lid_debounce_work, K_MSEC(LID_DEBOUNCE_MS));
 }
+
+void presence_isr(void)
+{
+    post_event(device_is_present() ? EVT_DEVICE_DETECTED : EVT_DEVICE_REMOVED);
+}
+
+/* UART */
+struct wearable_frame {
+    uint8_t len;
+    uint8_t data[WEARABLE_FRAME_MAX];
+};
+K_MSGQ_DEFINE(frame_q, sizeof(struct wearable_frame), 4, 4);
+
+void wearable_frame_received(const uint8_t *data, size_t len)
+{
+    struct wearable_frame f;
+
+    if (len == 0 || len > WEARABLE_FRAME_MAX) {
+        return;
+    }
+    f.len = (uint8_t)len;
+    memcpy(f.data, data, len);
+    k_msgq_put(&frame_q, &f, K_NO_WAIT);
+}
+
+void uart_thread(void *p1, void *p2, void *p3)
+{
+    ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
+    printk("UART thread started\n");
+
+    struct wearable_frame f;
+    struct wearable_status st;
+    bool was_charging = false, was_full = false, was_error = false;
+
+    while (1) {
+        k_msgq_get(&frame_q, &f, K_FOREVER);
+
+        if (wearable_frame_parse(f.data, f.len, &st) != 0) {
+            continue;
+        }
+
+        if (sm_get_state() == STATE_IDLE) {
+            was_charging = was_full = was_error = false;
+            continue;
+        }
+
+        ui_set_battery(st.battery);
+        ui_set_ble(st.ble);
+
+        if (st.charging && !was_charging) {
+            post_event(EVT_WEARABLE_CHARGING);
+        }
+        if (st.charge_full && !was_full) {
+            post_event(EVT_WEARABLE_FULL);
+        }
+        if (st.error && !was_error) {
+            post_event(EVT_WEARABLE_ERROR);
+        }
+        was_charging = st.charging;
+        was_full = st.charge_full;
+        was_error = st.error;
+    }
+}
+
+/* State thread */
+void state_thread(void *p1, void *p2, void *p3)
+{
+    ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
+    printk("State thread started\n");
+
+    system_event_t evt;
+    bool uv_running = false;
+
+    bool reinsert = false;
+
+    while (1) {
+        switch (sm_get_state()) {
+
+        /* ── IDLE: wait for a device ── */
+        case STATE_IDLE:
+            if (!reinsert && device_is_present()) {
+                sm_transition(STATE_CONNECT);
+                break;
+            }
+            k_msgq_get(&event_queue, &evt, K_FOREVER);
+            if (evt == EVT_DEVICE_REMOVED) {
+                reinsert = false;
+            } else if (evt == EVT_DEVICE_DETECTED && !reinsert) {
+                sm_transition(STATE_CONNECT);
+            }
+            break;
+
+        /* ── CONNECT: power on, wait for the wearable to report charging ── */
+        case STATE_CONNECT:
+            if (k_timer_remaining_get(&connect_timer) == 0) {
+                k_timer_start(&connect_timer, K_SECONDS(CONNECT_TIMEOUT_S), K_NO_WAIT);
+            }
+            k_msgq_get(&event_queue, &evt, K_FOREVER);
+            switch (evt) {
+            case EVT_WEARABLE_CHARGING:
+                k_timer_stop(&connect_timer);
+                sm_transition(STATE_CHARGE);
+                break;
+            case EVT_WEARABLE_FULL:
+                k_timer_stop(&connect_timer);
+                sm_transition(STATE_CLEAN);
+                break;
+            case EVT_DEVICE_REMOVED:
+                k_timer_stop(&connect_timer);
+                sm_raise_error(ERROR_DEVICE_REMOVED_EARLY);
+                break;
+            case EVT_CHARGE_NOT_STARTED:
+                sm_raise_error(ERROR_CHARGE_NOT_STARTED);
+                break;
+            case EVT_WEARABLE_ERROR:
+                k_timer_stop(&connect_timer);
+                sm_raise_error(ERROR_OVERCHARGE);
+                break;
+            default:
+                break;
+            }
+            break;
+
+        /* ── CHARGE: wait for full or a fault ── */
+        case STATE_CHARGE:
+            k_msgq_get(&event_queue, &evt, K_FOREVER);
+            switch (evt) {
+            case EVT_WEARABLE_FULL:
+                sm_transition(STATE_CLEAN);
+                break;
+            case EVT_WEARABLE_ERROR:
+                sm_raise_error(ERROR_OVERCHARGE);
+                break;
+            case EVT_DEVICE_REMOVED:
+                sm_raise_error(ERROR_DEVICE_REMOVED_EARLY);
+                break;
+            default:
+                break;
+            }
+            break;
+
+        /* ── CLEAN: UV runs only with the lid closed ── */
+        case STATE_CLEAN:
+            if (!uv_running && lid_is_closed() && device_is_present()) {
+                uv_set(true);
+                uv_running = true;
+                k_timer_start(&uv_timer, K_SECONDS(UV_CLEAN_TIME_S), K_NO_WAIT);
+            }
+            k_msgq_get(&event_queue, &evt, K_FOREVER);
+            switch (evt) {
+            case EVT_LID_OPENED:
+                if (uv_running) {
+                    k_timer_stop(&uv_timer);
+                    uv_running = false;
+                    sm_raise_error(ERROR_LID_OPEN_DURING_UV);
+                }
+                break;
+            case EVT_CLEAN_DONE:
+                uv_set(false);
+                uv_running = false;
+                sm_transition(STATE_DONE);
+                break;
+            case EVT_DEVICE_REMOVED:
+                if (!uv_running) {
+                    sm_transition(STATE_IDLE);
+                }
+                break;
+            case EVT_WEARABLE_ERROR:
+                k_timer_stop(&uv_timer);
+                uv_set(false);
+                uv_running = false;
+                sm_raise_error(ERROR_OVERCHARGE);
+                break;
+            default:
+                break;
+            }
+            break;
+
+        /* ── DONE: ready until the device is taken out ── */
+        case STATE_DONE:
+            k_msgq_get(&event_queue, &evt, K_FOREVER);
+            if (evt == EVT_DEVICE_REMOVED) {
+                sm_transition(STATE_IDLE);
+            }
+            break;
+
+        /* ── ERROR: UV and power already off, indicator red ── */
+        case STATE_ERROR: {
+            int64_t until = k_uptime_get() + (int64_t)ERROR_TIMEOUT_MIN * 60 * MSEC_PER_SEC;
+            int64_t left;
+            bool leave = false;
+
+            while (!leave && (left = until - k_uptime_get()) > 0) {
+                if (k_msgq_get(&event_queue, &evt, K_MSEC(left)) != 0) {
+                    break;                      /* timed out */
+                }
+                if (evt == EVT_DEVICE_REMOVED || evt == EVT_DEVICE_DETECTED) {
+                    leave = true;
+                }
+            }
+
+            if (!leave && device_is_present()) {
+                reinsert = true;
+            }
+            sm_transition(STATE_IDLE);
+            break;
+        }
+
+        default:
+            printk("Unknown state: %d\n", sm_get_state());
+            k_msleep(1000);
+            break;
+        }
+    }
+}
+
+K_THREAD_STACK_DEFINE(state_stack, STATE_STACK_SIZE);
+K_THREAD_STACK_DEFINE(uart_stack, UART_STACK_SIZE);
+static struct k_thread state_thread_data;
+static struct k_thread uart_thread_data;
 
 int main(void)
 {
-	if(chg_init()) {
-		printk("charging enable not ready\n");
-		return 0;
-	}
-	if (!adc_is_ready_dt(&imon) || adc_channel_setup_dt(&imon)) {
-		printk("adc not ready\n");
-		return 0;
-	}
-	// if (led_fx_init()) {
-	// 	printk("strip not ready\n");
-	// 	return 0;
-	// }
+    printk("--------- BOOTING CHARGING CASE ---------\n");
 
-	while (1) {
-		chg_set(true);
+    error_code_t boot_error = ERROR_NONE;
+    uv_set(false);
 
-		/* LEDs off while sampling: their ~100 mA ground return shifts CHG_IMON by ~25 mV */
-		static struct led_rgb off[NUM_LEDS];
-		update_color(off);
-		k_msleep(5);
+    sm_init(boot_error);
 
-		int32_t mv = imon_mv();          /* one (averaged) read, so mV and mA match */
-		int32_t ua = imon_ua(mv);
-		printk("chg ON  imon=%d mV  %d.%02d mA\n", mv, ua / 1000, (ua % 1000) / 10);
-		// k_msleep(500);
-		
-		// printk("HelloWorld\n");
-		bounce();                        /* accelerate / decelerate (default) */
-		// bounce(.ease = ease_spring);
-	}
+    k_tid_t state_tid = k_thread_create(
+        &state_thread_data, state_stack, K_THREAD_STACK_SIZEOF(state_stack),
+        state_thread, NULL, NULL, NULL, STATE_PRIORITY, 0, K_NO_WAIT);
+    k_thread_name_set(state_tid, "state");
+
+    k_tid_t uart_tid = k_thread_create(
+        &uart_thread_data, uart_stack, K_THREAD_STACK_SIZEOF(uart_stack),
+        uart_thread, NULL, NULL, NULL, UART_PRIORITY, 0, K_NO_WAIT);
+    k_thread_name_set(uart_tid, "uart");
+
+    return 0;
 }
