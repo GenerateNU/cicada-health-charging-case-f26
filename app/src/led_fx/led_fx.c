@@ -58,10 +58,12 @@ void bounce_run(struct bounce_cfg c)
 				int d = abs(i * SUB - pos);                       /* distance to glow center */
 				int b = d >= WIDTH ? 0 : 255 * (WIDTH - d) * (WIDTH - d) / (WIDTH * WIDTH);   /* squared falloff */
 
+				struct led_rgb col = c.colors ? c.colors[i] : c.color;   /* per-LED or one color */
+
 				pixels[i] = (struct led_rgb){
-					.r = c.color.r * b / 255,
-					.g = c.color.g * b / 255,
-					.b = c.color.b * b / 255,
+					.r = col.r * b / 255,
+					.g = col.g * b / 255,
+					.b = col.b * b / 255,
 				};
 			}
 			led_strip_update_rgb(strip, pixels, NUM_LEDS);
@@ -72,4 +74,54 @@ void bounce_run(struct bounce_cfg c)
 
 void update_color(struct led_rgb colors[static NUM_LEDS]){
 	led_strip_update_rgb(strip, colors, NUM_LEDS);
+}
+
+/* Battery gauge */
+
+#define CHG_FILL_MS  2000   /* charging: current level → full */
+#define CHG_HOLD_MS  500    /* charging: hold full */
+#define CHG_FADE_MS  400    /* charging: fade back to current level */
+
+/* LEDs lit for a battery level: 0 % → 0, 1–25 % → 1, 26–50 % → 2, 51–75 % → 3, 76–100 % → 4 */
+static int battery_lit(int pct)
+{
+	return (CLAMP(pct, 0, 100) * NUM_LEDS + 99) / 100;
+}
+
+/* b = 0..1, squared so fades look even to the eye */
+static struct led_rgb dim(struct led_rgb c, float b)
+{
+	b *= b;
+	return (struct led_rgb){ .r = c.r * b, .g = c.g * b, .b = c.b * b };
+}
+
+/* One frame: LEDs below `lit` solid; LED i above that at (p - i) clamped to 0..1, times `fade`.
+ * p = fill front position, in LEDs. */
+static void gauge_frame(struct led_rgb c, int lit, float p, float fade)
+{
+	for (int i = 0; i < NUM_LEDS; i++) {
+		pixels[i] = i < lit ? c : dim(c, CLAMP(p - i, 0.0f, 1.0f) * fade);
+	}
+	led_strip_update_rgb(strip, pixels, NUM_LEDS);
+	k_msleep(FRAME_MS);
+}
+
+void battery_show(int pct, struct led_rgb color)
+{
+	gauge_frame(color, battery_lit(pct), 0, 0);
+}
+
+void battery_charging(int pct, struct led_rgb color)
+{
+	const int lit = battery_lit(pct);
+	int n = CHG_FILL_MS / FRAME_MS;
+
+	for (int s = 0; s <= n; s++) {      /* fill: front eases from current level to the top */
+		gauge_frame(color, lit, lit + ease_in_out((float)s / n) * (NUM_LEDS - lit), 1);
+	}
+	k_msleep(CHG_HOLD_MS);
+	n = CHG_FADE_MS / FRAME_MS;
+	for (int s = 0; s <= n; s++) {      /* fade the added LEDs back out, ready to repeat */
+		gauge_frame(color, lit, NUM_LEDS, 1 - ease_in_out((float)s / n));
+	}
 }

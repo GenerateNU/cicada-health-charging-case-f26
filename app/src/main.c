@@ -1,12 +1,23 @@
 #include <zephyr/kernel.h>
 #include <string.h>
+#include <zephyr/sys/atomic.h>
 #include "states/states.h"
 #include "uart/uart.h"
+#include "led_fx/led_fx.h"
 
 #define STATE_STACK_SIZE    2048
 #define STATE_PRIORITY      3
 #define UART_STACK_SIZE     1536
 #define UART_PRIORITY       4
+#define LED_STACK_SIZE      1024
+#define LED_PRIORITY        6       /* lowest: animation only, never blocks the state machine */
+
+#define LED_COLOR_CHARGING  LED_HEX(0xFF7800)   /* orange */
+#define LED_COLOR_CLEANING  LED_HEX(0x6000FF)   /* UV violet */
+#define LED_COLOR_READY     LED_HEX(0x00FF00)   /* green */
+#define LED_COLOR_ERROR     LED_HEX(0xFF0000)   /* red */
+#define LED_OFF             LED_HEX(0)
+#define ERROR_BLINK_MS      500
 
 #define WEARABLE_FRAME_MAX  16
 
@@ -49,6 +60,88 @@ void lid_isr(void)
 void presence_isr(void)
 {
     post_event(device_is_present() ? EVT_DEVICE_DETECTED : EVT_DEVICE_REMOVED);
+}
+
+/* LEDs
+ * ui_set*() only record what to show (called from the state/UART threads);
+ * led_thread draws it, since battery_charging() and bounce() block for seconds. */
+static atomic_t ui_case = ATOMIC_INIT(UI_IDLE);
+static atomic_t ui_batt = ATOMIC_INIT(UI_BATT_UNKNOWN);
+static K_SEM_DEFINE(ui_changed, 0, 1);
+
+void ui_set(ui_case_t status)
+{
+    atomic_set(&ui_case, status);
+    k_sem_give(&ui_changed);
+}
+
+void ui_set_battery(ui_batt_t level)
+{
+    if (atomic_set(&ui_batt, level) != level) {
+        k_sem_give(&ui_changed);
+    }
+}
+
+void ui_set_ble(ui_ble_t ble)
+{
+    ARG_UNUSED(ble);    /* no LED for BLE yet */
+}
+
+/* ui_batt_t → percent for battery_show()/battery_charging() (0 % = no LEDs lit) */
+static int ui_batt_pct(ui_batt_t level)
+{
+    switch (level) {
+    case UI_BATT_BELOW_25: return 10;   /* 1 LED */
+    case UI_BATT_25:       return 25;   /* 1 LED */
+    case UI_BATT_50:       return 50;   /* 2 LEDs */
+    case UI_BATT_75:       return 75;   /* 3 LEDs */
+    case UI_BATT_100:      return 100;  /* 4 LEDs */
+    default:               return 0;    /* unknown: whole bar animates */
+    }
+}
+
+void led_thread(void *p1, void *p2, void *p3)
+{
+    ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
+
+    if (led_fx_init() != 0) {
+        printk("LED: strip not ready\n");
+        return;
+    }
+    printk("LED thread started\n");
+
+    bool blink_on = false;
+
+    while (1) {
+        int pct = ui_batt_pct((ui_batt_t)atomic_get(&ui_batt));
+
+        switch ((ui_case_t)atomic_get(&ui_case)) {
+        case UI_CHARGING:       /* one ~3 s fill cycle, then re-check state */
+            battery_charging(pct, LED_COLOR_CHARGING);
+            break;
+
+        case UI_FULL_CLEANING:  /* one ~2 s violet sweep while UV cleans */
+            bounce(.color = LED_COLOR_CLEANING);
+            break;
+
+        case UI_READY:          /* charged + cleaned: full green bar */
+            battery_show(100, LED_COLOR_READY);
+            k_sem_take(&ui_changed, K_FOREVER);
+            break;
+
+        case UI_ERROR:          /* whole bar blinks red */
+            blink_on = !blink_on;
+            battery_show(blink_on ? 100 : 0, LED_COLOR_ERROR);
+            k_sem_take(&ui_changed, K_MSEC(ERROR_BLINK_MS));
+            break;
+
+        case UI_IDLE:
+        default:
+            battery_show(0, LED_OFF);
+            k_sem_take(&ui_changed, K_FOREVER);
+            break;
+        }
+    }
 }
 
 /* UART */
@@ -263,8 +356,10 @@ void state_thread(void *p1, void *p2, void *p3)
 
 K_THREAD_STACK_DEFINE(state_stack, STATE_STACK_SIZE);
 K_THREAD_STACK_DEFINE(uart_stack, UART_STACK_SIZE);
+K_THREAD_STACK_DEFINE(led_stack, LED_STACK_SIZE);
 static struct k_thread state_thread_data;
 static struct k_thread uart_thread_data;
+static struct k_thread led_thread_data;
 
 int main(void)
 {
@@ -288,6 +383,11 @@ int main(void)
         &uart_thread_data, uart_stack, K_THREAD_STACK_SIZEOF(uart_stack),
         uart_thread, NULL, NULL, NULL, UART_PRIORITY, 0, K_NO_WAIT);
     k_thread_name_set(uart_tid, "uart");
+
+    k_tid_t led_tid = k_thread_create(
+        &led_thread_data, led_stack, K_THREAD_STACK_SIZEOF(led_stack),
+        led_thread, NULL, NULL, NULL, LED_PRIORITY, 0, K_NO_WAIT);
+    k_thread_name_set(led_tid, "led");
 
     return 0;
 }
