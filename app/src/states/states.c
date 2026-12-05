@@ -1,6 +1,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/atomic.h>
 #include "states.h"
+#include "uart.h"
 
 static atomic_t current_state = ATOMIC_INIT(STATE_IDLE);
 static atomic_t previous_state = ATOMIC_INIT(STATE_IDLE);
@@ -31,6 +32,7 @@ static void idle_entry(void)
 static void connect_entry(void)
 {
     charge_power_set(true);
+    case_uart_rx_enable(true);
     ui_set(UI_CHARGING);
 }
 

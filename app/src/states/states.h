@@ -25,17 +25,10 @@ typedef enum {
     EVT_DEVICE_DETECTED,
     EVT_DEVICE_REMOVED,
 
-    /* Current monitor (sensor thread) */
-    EVT_CHARGE_STARTED,     /* current rose above CHARGE_START threshold */
-    EVT_CHARGE_COMPLETE,    /* current fell below CHARGE_DONE threshold */
-    EVT_OVERCURRENT,        /* current above OVERCURRENT threshold */
-    EVT_CHARGE_NOT_STARTED, /* CONNECT timed out with no charge current */
-
     /* Timers */
-    EVT_CLEAN_DONE,         /* UV timer expired */
+    EVT_CLEAN_DONE,
     EVT_ERROR_TIMEOUT,
 
-    /* Optional: status frames from the wearable over UART */
     EVT_WEARABLE_FULL,
     EVT_WEARABLE_ERROR,
     EVT_WEARABLE_CHARGING,
@@ -72,6 +65,8 @@ typedef enum {
     UI_BLE_OFF,
     UI_BLE_ADVERTISING,
     UI_BLE_CONNECTED,
+    UI_BLE_TRANSFERRING,
+    UI_BLE_TRANSFER_COMPLETE,
 } ui_ble_t;
 
 struct wearable_status {
@@ -80,6 +75,7 @@ struct wearable_status {
     bool      charging;
     bool      charge_full;
     bool      error;
+    uint8_t   error_mask;
 };
 
 void sm_init(error_code_t boot_error);

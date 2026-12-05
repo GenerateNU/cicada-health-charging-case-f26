@@ -1,10 +1,11 @@
 #include <zephyr/kernel.h>
 #include <string.h>
-#include "states.h"
+#include "states/states.h"
+#include "uart/uart.h"
 
-#define STATE_STACK_SIZE    1024
+#define STATE_STACK_SIZE    2048
 #define STATE_PRIORITY      3
-#define UART_STACK_SIZE     768
+#define UART_STACK_SIZE     1536
 #define UART_PRIORITY       4
 
 #define WEARABLE_FRAME_MAX  16
@@ -271,6 +272,10 @@ int main(void)
 
     error_code_t boot_error = ERROR_NONE;
     uv_set(false);
+
+    if (case_uart_init() < 0) {
+        printk("UART: init failed, retainer status unavailable\n");
+    }
 
     sm_init(boot_error);
 
