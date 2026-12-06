@@ -71,7 +71,7 @@ enum led_pattern {
 	LED_PAT_COUNT
 };
 
-/* Show a pattern (one ~8 ms frame). Same pattern again = no-op, blink phase kept.
- * Blinking: a k_timer posts EVT_LED_TICK; call led_tick() from the main thread for it. */
+/* Never blocks: records the pattern and wakes the LED thread (started by led_fx_init()),
+ * which draws it with the functions above: static gauge, blink, battery_charging() or
+ * bounce(). A new pattern shows at the end of the running animation cycle (<= ~3 s). */
 void led_set(enum led_pattern p);
-void led_tick(void);

@@ -1,27 +1,28 @@
 /*
  * Retainer -> case UART link (USART1 RX only, alias case-uart).
  *
- * ISR: drain the RX FIFO into a ring buffer, post one EVT_UART_RX (until the
- * thread has caught up). Thread: uart_link_process() reassembles and checks
- * frames and posts each valid one as EVT_FRAME.
+ * ISR: drain the RX FIFO into a ring buffer and wake the UART thread; nothing else.
+ * UART thread: reassemble and check frames, post each valid one as EVT_FRAME to
+ * the state machine. Retainer data beyond status frames gets handled here later.
  */
 #include <errno.h>
 #include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/uart.h>
-#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/crc.h>
 #include <zephyr/sys/ring_buffer.h>
 #include "uart.h"
 #include "events.h"
 
-#define RX_RING_SIZE 32     /* > 4 frames; the thread drains it well within one frame time */
+#define RX_RING_SIZE      32    /* > 4 frames; the thread drains it well within one frame time */
+#define UART_STACK_SIZE   512
+#define UART_PRIORITY     4     /* above the state machine (5): frames are parsed promptly */
 
 static const struct device *const uart = DEVICE_DT_GET(DT_ALIAS(case_uart));
 
 RING_BUF_DECLARE(rx_ring, RX_RING_SIZE);
-static atomic_t rx_pending;          /* EVT_UART_RX already in the queue */
+static K_SEM_DEFINE(rx_sem, 0, 1);  /* ISR -> thread: bytes waiting */
 
 /* Parser state: thread context only */
 static uint8_t frame[CASE_LINK_FRAME_LEN];
@@ -43,10 +44,7 @@ static void uart_isr(const struct device *dev, void *user_data)
 		}
 		ring_buf_put(&rx_ring, tmp, n);     /* full: excess bytes dropped, CRC catches it */
 	}
-	if (!ring_buf_is_empty(&rx_ring) && !atomic_set(&rx_pending, 1) &&
-	    event_post(EVT_UART_RX, 0) != 0) {
-		atomic_set(&rx_pending, 0);          /* queue full: retry on the next byte */
-	}
+	k_sem_give(&rx_sem);
 }
 
 /* frame[] holds CASE_LINK_FRAME_LEN bytes starting with SYNC. 0 = valid. */
@@ -57,6 +55,9 @@ static int frame_check(void)
 	}
 	if ((uint8_t)crc16_ccitt(0xFF, &frame[1], 5) != frame[6]) {
 		return -EBADMSG;
+	}
+	if (frame[2] > BATT_LEVEL_100 || frame[3] > CHG_ERROR) {
+		return -ERANGE;                     /* CRC ok but values unknown to this firmware */
 	}
 	return 0;
 }
@@ -95,46 +96,46 @@ static void parse_byte(uint8_t b)
 	memmove(frame, s, frame_len);
 }
 
-void uart_link_process(void)
+static void uart_thread(void *p1, void *p2, void *p3)
 {
+	ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
 	uint8_t buf[8];
 	uint32_t n;
 
-	/* Clear first: bytes arriving while we drain post a new EVT_UART_RX */
-	atomic_set(&rx_pending, 0);
+	while (1) {
+		k_sem_take(&rx_sem, K_FOREVER);
+		do {
+			unsigned int key = irq_lock();     /* ISR is the producer */
 
-	do {
-		unsigned int key = irq_lock();     /* ISR is the producer */
+			n = ring_buf_get(&rx_ring, buf, sizeof(buf));
+			irq_unlock(key);
 
-		n = ring_buf_get(&rx_ring, buf, sizeof(buf));
-		irq_unlock(key);
-
-		for (uint32_t i = 0; i < n; i++) {
-			parse_byte(buf[i]);
-		}
-	} while (n);
+			for (uint32_t i = 0; i < n; i++) {
+				parse_byte(buf[i]);
+			}
+		} while (n);
+	}
 }
+
+K_THREAD_DEFINE(uart_tid, UART_STACK_SIZE, uart_thread, NULL, NULL, NULL,
+		UART_PRIORITY, 0, 0);
 
 int case_uart_init(void)
 {
+	uint8_t dummy;
+	int ret;
+
 	if (!device_is_ready(uart)) {
 		return -ENODEV;
 	}
-	return uart_irq_callback_user_data_set(uart, uart_isr, NULL);
-}
-
-void case_uart_rx_enable(bool enable)
-{
-	uart_irq_rx_disable(uart);
-	if (enable) {
-		uint8_t dummy;
-
-		while (uart_fifo_read(uart, &dummy, 1) == 1) {
-			/* drop whatever arrived while disabled */
-		}
-		ring_buf_reset(&rx_ring);
-		atomic_set(&rx_pending, 0);
-		frame_len = 0;
-		uart_irq_rx_enable(uart);
+	ret = uart_irq_callback_user_data_set(uart, uart_isr, NULL);
+	if (ret) {
+		return ret;
 	}
+	while (uart_fifo_read(uart, &dummy, 1) == 1) {
+		/* drop whatever arrived before init */
+	}
+	/* Always on: frames outside CONNECT/CHARGE/CLEAN are ignored by the state machine */
+	uart_irq_rx_enable(uart);
+	return 0;
 }

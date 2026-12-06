@@ -29,9 +29,15 @@ float ease_spring(float u) { return 1 - expf(-DAMPING * u) * cosf(WOBBLES * 2 * 
 static const struct device *const strip = DEVICE_DT_GET(STRIP_NODE);
 static struct led_rgb pixels[NUM_LEDS];
 
+extern const k_tid_t led_fx_tid;    /* K_THREAD_DEFINE at the end of this file */
+
 int led_fx_init(void)
 {
-	return device_is_ready(strip) ? 0 : -ENODEV;
+	if (!device_is_ready(strip)) {
+		return -ENODEV;
+	}
+	k_thread_start(led_fx_tid);
+	return 0;
 }
 
 /* Blocking: one round trip (out + back) takes 2 * c.ms.
@@ -125,3 +131,77 @@ void battery_charging(int pct, struct led_rgb color)
 		gauge_frame(color, lit, NUM_LEDS, 1 - ease_in_out((float)s / n));
 	}
 }
+
+/* Case status patterns: one table row per state, drawn by the LED thread with the
+ * functions above. Blue belongs to CONNECTED only. */
+
+enum led_anim {
+	ANIM_STATIC,    /* battery_show(pct, color), blinking if blink_ms */
+	ANIM_CHARGING,  /* battery_charging(pct, color), one ~3 s cycle per loop */
+	ANIM_BOUNCE,    /* bounce(.color), one ~2 s round trip per loop */
+};
+
+struct led_pat {
+	struct led_rgb color;
+	uint8_t pct;            /* gauge level: 0 = no LEDs, 100 = all */
+	uint8_t anim;           /* enum led_anim */
+	uint16_t blink_ms;      /* ANIM_STATIC only: 0 = solid, else on/off half period */
+};
+
+static const struct led_pat pats[LED_PAT_COUNT] = {
+	[LED_PAT_OFF]        = { LED_HEX(0x000000), 0,   ANIM_STATIC,   0   },
+	[LED_PAT_CONNECTED]  = { LED_HEX(0x0000FF), 100, ANIM_STATIC,   0   },  /* blue */
+	[LED_PAT_CHARGE_0]   = { LED_HEX(0xFF7800), 10,  ANIM_CHARGING, 0   },  /* orange */
+	[LED_PAT_CHARGE_25]  = { LED_HEX(0xFF7800), 25,  ANIM_CHARGING, 0   },
+	[LED_PAT_CHARGE_50]  = { LED_HEX(0xFF7800), 50,  ANIM_CHARGING, 0   },
+	[LED_PAT_CHARGE_75]  = { LED_HEX(0xFF7800), 75,  ANIM_CHARGING, 0   },
+	[LED_PAT_CHARGE_100] = { LED_HEX(0xFF7800), 100, ANIM_STATIC,   0   },  /* full: steady */
+	[LED_PAT_CLEANING]   = { LED_HEX(0x6000FF), 0,   ANIM_BOUNCE,   0   },  /* UV violet */
+	[LED_PAT_READY]      = { LED_HEX(0x00FF00), 100, ANIM_STATIC,   0   },  /* green */
+	[LED_PAT_ERROR]      = { LED_HEX(0xFF0000), 100, ANIM_STATIC,   500 },  /* red blink */
+};
+
+#define LED_STACK_SIZE 768
+#define LED_PRIORITY   6        /* lowest app priority: never delays the state machine */
+
+static atomic_t led_want = ATOMIC_INIT(LED_PAT_OFF);
+static K_SEM_DEFINE(led_wake, 0, 1);
+
+void led_set(enum led_pattern p)
+{
+	if (p < LED_PAT_COUNT && atomic_set(&led_want, p) != p) {
+		k_sem_give(&led_wake);
+	}
+}
+
+static void led_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
+	int shown = -1;
+	bool on = false;
+
+	while (1) {
+		int p = atomic_get(&led_want);
+		const struct led_pat *pat = &pats[p];
+
+		on = (p != shown) ? true : !on;     /* a new pattern starts in the "on" phase */
+		shown = p;
+
+		switch (pat->anim) {
+		case ANIM_CHARGING:
+			battery_charging(pat->pct, pat->color);
+			break;
+		case ANIM_BOUNCE:
+			bounce(.color = pat->color);
+			break;
+		default:
+			battery_show(on ? pat->pct : 0, pat->color);
+			/* blink: wake for the next phase, or on led_set(); solid: only on led_set() */
+			k_sem_take(&led_wake, pat->blink_ms ? K_MSEC(pat->blink_ms) : K_FOREVER);
+			break;
+		}
+	}
+}
+
+K_THREAD_DEFINE(led_fx_tid, LED_STACK_SIZE, led_thread, NULL, NULL, NULL,
+		LED_PRIORITY, 0, SYS_FOREVER_MS);   /* started by led_fx_init() */

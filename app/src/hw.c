@@ -17,7 +17,12 @@
 /* Active level is in the devicetree: 1 = lid closed / device present / UV on / charge on */
 static const struct gpio_dt_spec lid = GPIO_DT_SPEC_GET(USER_NODE, lid_hall_gpios);
 static const struct gpio_dt_spec dev = GPIO_DT_SPEC_GET(USER_NODE, dev_sense_gpios);
+/* TODO(hw): UV enable pin is not in chg_case.dts yet. Until `uv-en-gpios` is added to
+ * zephyr,user, uv_set() does nothing and hw_init() warns. */
+#define HAS_UV DT_NODE_HAS_PROP(USER_NODE, uv_en_gpios)
+#if HAS_UV
 static const struct gpio_dt_spec uv  = GPIO_DT_SPEC_GET(USER_NODE, uv_en_gpios);
+#endif
 static const struct gpio_dt_spec chg = GPIO_DT_SPEC_GET(USER_NODE, chg_en_gpios);
 
 static struct gpio_callback input_cb;
@@ -32,8 +37,12 @@ bool device_is_present(void) { return gpio_pin_get_dt(&dev) == 1; }
 
 void uv_set(bool on)
 {
+#if HAS_UV
 	/* Interlock: never turn UV on with the lid open, whatever the caller thinks. */
 	gpio_pin_set_dt(&uv, on && lid_is_closed());
+#else
+	ARG_UNUSED(on);
+#endif
 }
 
 void charge_power_set(bool on)
@@ -75,13 +84,16 @@ int hw_init(void)
 {
 	int ret = 0;
 
-	if (!gpio_is_ready_dt(&lid) || !gpio_is_ready_dt(&dev) ||
-	    !gpio_is_ready_dt(&uv) || !gpio_is_ready_dt(&chg)) {
+	if (!gpio_is_ready_dt(&lid) || !gpio_is_ready_dt(&dev) || !gpio_is_ready_dt(&chg)) {
 		return -ENODEV;
 	}
 
 	/* Outputs first, both off */
+#if HAS_UV
 	ret |= gpio_pin_configure_dt(&uv, GPIO_OUTPUT_INACTIVE);
+#else
+	printk("HW: no uv-en-gpios in devicetree, UV disabled\n");
+#endif
 	ret |= gpio_pin_configure_dt(&chg, GPIO_OUTPUT_INACTIVE);
 
 	ret |= gpio_pin_configure_dt(&lid, GPIO_INPUT);
