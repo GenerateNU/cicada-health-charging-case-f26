@@ -59,7 +59,8 @@ float ease_spring(float u);
  * (LED_PAT_CHARGE_0 + enum batt_level). Colors and blink rates live in led_fx.c. */
 enum led_pattern {
 	LED_PAT_OFF = 0,        /* IDLE, and CONNECT until the first valid frame */
-	LED_PAT_CONNECTED,      /* CONNECT, link up: solid blue (used by nothing else) */
+	LED_PAT_CONNECTED,      /* CONNECT, wearable Bluetooth connected: solid blue */
+	LED_PAT_BLE_DISCONNECTED, /* CONNECT, wearable Bluetooth not connected: slow blue blink */
 	LED_PAT_CHARGE_0,       /* CHARGE, < 25 % */
 	LED_PAT_CHARGE_25,
 	LED_PAT_CHARGE_50,

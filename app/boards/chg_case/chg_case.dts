@@ -25,16 +25,18 @@
 	};
 
 	zephyr,user{
-		/* Active level = what hw.c reads as 1: lid closed / device present / output on. */
+		/* Active level = what the code reads/writes as 1: lid closed / device present / output on. */
 		lid-hall-gpios = <&gpioa 0 GPIO_ACTIVE_LOW>; // PIN 7, LID_HALL_N (0V = closed)
 		dev-sense-gpios = <&gpioa 1 GPIO_ACTIVE_LOW>; // PIN 8, DEV_SENSE_N (0V = device present)
-		/* TODO(hw): UV enable pin unknown. Add it here, e.g.
-		 * uv-en-gpios = <&gpioa 5 GPIO_ACTIVE_HIGH>;
-		 * Until then UV output is disabled in firmware (see hw.c). */
+		uv-en-gpios = <&gpioa 11 GPIO_ACTIVE_HIGH>; // PA11, UV_PWM (3V3 = UV drivers on; Q1 also cuts UV with the lid open)
 		usb-flt-gpios = <&gpioa 4 GPIO_ACTIVE_HIGH>; // PIN 9, USB_FLT_N (0V = fault)
 		chg-en-gpios = <&gpiob 0 GPIO_ACTIVE_HIGH>; // PIN 15, EFUSE_CHG_EN (0V = disabled)
 		chg-flt-gpios = <&gpiob 3 (GPIO_ACTIVE_HIGH | GPIO_PULL_UP)>; // PIN 20, EFUSE_CHG_FLT (0V = fault)
-		io-channels = <&adc1 16>;                                       // PIN 17, PA12 = CHG_IMON
+		/* chg_pins reads the FIRST entry (unnamed ADC_DT_SPEC_GET): keep imon first. */
+		io-channels = <&adc1 16>,   // PIN 17, PA12 = CHG_IMON
+			      <&adc1 5>,    // PA5 = CC1_SENSE
+			      <&adc1 6>;    // PA6 = CC2_SENSE
+		io-channel-names = "imon", "cc1", "cc2";
 	};
 };
 
@@ -42,7 +44,7 @@
 	clocks = <&rcc STM32_CLOCK(APB1_2, 20)>,
 		 <&rcc STM32_SRC_SYSCLK ADC_SEL(0)>;
 	clock-names = "adcx", "adc_ker";
-	pinctrl-0 = <&adc1_in16_pa12>;
+	pinctrl-0 = <&adc1_in16_pa12 &adc1_in5_pa5 &adc1_in6_pa6>;
 	pinctrl-names = "default";
 	st,adc-clock-source = "ASYNC";
 	st,adc-prescaler = <4>;
@@ -53,6 +55,22 @@
 
 	channel@10 {                       /* @10 hex = channel 16 */
 		reg = <16>;
+		zephyr,gain = "ADC_GAIN_1";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,resolution = <12>;
+	};
+
+	channel@5 {                        /* CC1_SENSE (usbc_sense) */
+		reg = <5>;
+		zephyr,gain = "ADC_GAIN_1";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,resolution = <12>;
+	};
+
+	channel@6 {                        /* CC2_SENSE (usbc_sense) */
+		reg = <6>;
 		zephyr,gain = "ADC_GAIN_1";
 		zephyr,reference = "ADC_REF_INTERNAL";
 		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;

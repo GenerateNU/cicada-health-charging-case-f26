@@ -68,8 +68,8 @@ static void frame_emit(void)
 		.id = EVT_FRAME,
 		.batt = frame[2],
 		.chg = (frame[5] & ERR_PMIC) ? CHG_ERROR : frame[3],
+		.ble = frame[4],    /* not range-checked: an unknown value just reads as "not connected" */
 	};
-	/* frame[4] (BLE state) is parsed by nothing yet: no LED for it. */
 	event_post_full(&e);
 }
 

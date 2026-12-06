@@ -133,7 +133,7 @@ void battery_charging(int pct, struct led_rgb color)
 }
 
 /* Case status patterns: one table row per state, drawn by the LED thread with the
- * functions above. Blue belongs to CONNECTED only. */
+ * functions above. Blue belongs to CONNECT only (the wearable's Bluetooth state). */
 
 enum led_anim {
 	ANIM_STATIC,    /* battery_show(pct, color), blinking if blink_ms */
@@ -151,6 +151,7 @@ struct led_pat {
 static const struct led_pat pats[LED_PAT_COUNT] = {
 	[LED_PAT_OFF]        = { LED_HEX(0x000000), 0,   ANIM_STATIC,   0   },
 	[LED_PAT_CONNECTED]  = { LED_HEX(0x0000FF), 100, ANIM_STATIC,   0   },  /* blue */
+	[LED_PAT_BLE_DISCONNECTED] = { LED_HEX(0x0000FF), 100, ANIM_STATIC, 1000 },  /* slow blue blink */
 	[LED_PAT_CHARGE_0]   = { LED_HEX(0xFF7800), 10,  ANIM_CHARGING, 0   },  /* orange */
 	[LED_PAT_CHARGE_25]  = { LED_HEX(0xFF7800), 25,  ANIM_CHARGING, 0   },
 	[LED_PAT_CHARGE_50]  = { LED_HEX(0xFF7800), 50,  ANIM_CHARGING, 0   },

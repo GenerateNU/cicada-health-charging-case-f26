@@ -51,7 +51,7 @@ enum ble_state {
 #define ERR_WDT_RESET (1u << 4)
 
 /* RX ISR only copies bytes into a ring buffer and wakes the UART thread, which
- * parses frames and posts each valid one as EVT_FRAME (.chg, .batt).
+ * parses frames and posts each valid one as EVT_FRAME (.chg, .batt, .ble).
  * An ERR_PMIC bit is reported as CHG_ERROR. */
 int case_uart_init(void);
 
