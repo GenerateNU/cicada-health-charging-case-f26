@@ -13,6 +13,10 @@
 	model = "Charging Case";
 	compatible = "dennischang,chg-case";
 
+	aliases {
+		case-uart = &usart1;   /* retainer link, CHG_RX on J5 pin 1 */
+	};
+
 	chosen {
 		zephyr,console = &usart2;
 		zephyr,shell-uart = &usart2;
@@ -83,7 +87,15 @@
 	status = "okay";
 };
 
-/* 
+/* Retainer link: RX only. PB6 (USART1_TX) shares package pin 20 with PB3 CHG_FLT, so no TX pin. */
+&usart1 {
+	pinctrl-0 = <&usart1_rx_pb7>;   // PIN 1, CHG_RX
+	pinctrl-names = "default";
+	current-speed = <115200>;
+	status = "okay";
+};
+
+/*
 
 &i2c2 {
 	pinctrl-0 = <&i2c2_scl_pa11 &i2c2_sda_pa12>;

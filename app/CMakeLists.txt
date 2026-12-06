@@ -7,6 +7,7 @@ project(blinky)
 # target_sources(app PRIVATE src/main.c)
 target_sources(app PRIVATE  src/main.c 
                             src/led_fx/led_fx.c
-                            src/states/states.c)
+                            src/states/states.c
+                            src/uart/uart.c)
 
-target_include_directories(app PRIVATE src/states)
+target_include_directories(app PRIVATE src/states src/uart)

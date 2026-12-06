@@ -32,6 +32,7 @@ typedef enum {
     EVT_WEARABLE_FULL,
     EVT_WEARABLE_ERROR,
     EVT_WEARABLE_CHARGING,
+    EVT_CHARGE_NOT_STARTED,     /* connect timer expired with no charging report */
 } system_event_t;
 
 typedef enum {

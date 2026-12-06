@@ -52,3 +52,26 @@ void bounce_run(struct bounce_cfg c);   // blocking, 2 × .ms; call through boun
 float ease_linear(float u);
 float ease_in_out(float u);
 float ease_spring(float u);
+
+/* ---- 6. Case status patterns (non-blocking) ------------------------------------------ */
+
+/* One row of the pattern table per case state; CHARGE has one row per battery level
+ * (LED_PAT_CHARGE_0 + enum batt_level). Colors and blink rates live in led_fx.c. */
+enum led_pattern {
+	LED_PAT_OFF = 0,        /* IDLE, and CONNECT until the first valid frame */
+	LED_PAT_CONNECTED,      /* CONNECT, link up: solid blue (used by nothing else) */
+	LED_PAT_CHARGE_0,       /* CHARGE, < 25 % */
+	LED_PAT_CHARGE_25,
+	LED_PAT_CHARGE_50,
+	LED_PAT_CHARGE_75,
+	LED_PAT_CHARGE_100,
+	LED_PAT_CLEANING,       /* CLEAN */
+	LED_PAT_READY,          /* DONE */
+	LED_PAT_ERROR,          /* ERROR */
+	LED_PAT_COUNT
+};
+
+/* Show a pattern (one ~8 ms frame). Same pattern again = no-op, blink phase kept.
+ * Blinking: a k_timer posts EVT_LED_TICK; call led_tick() from the main thread for it. */
+void led_set(enum led_pattern p);
+void led_tick(void);

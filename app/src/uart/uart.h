@@ -3,7 +3,6 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include <zephyr/kernel.h>
 
 /*
 * Case link protocol
@@ -49,9 +48,13 @@ enum ble_state {
 #define ERR_FLASH     (1u << 1)
 #define ERR_PMIC      (1u << 2)
 #define ERR_BLE       (1u << 3)
-#define ERR_WDT_RESET (1u << 4) 
+#define ERR_WDT_RESET (1u << 4)
 
+/* RX ISR only copies bytes into a ring buffer and posts EVT_UART_RX.
+ * The main thread calls uart_link_process() on EVT_UART_RX; each valid frame
+ * is posted as EVT_FRAME (.chg, .batt). An ERR_PMIC bit is reported as CHG_ERROR. */
 int case_uart_init(void);
 void case_uart_rx_enable(bool enable);
+void uart_link_process(void);
 
 #endif
