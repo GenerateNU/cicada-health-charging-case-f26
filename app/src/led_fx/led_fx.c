@@ -20,12 +20,23 @@
 #define DAMPING    5.0f   /* spring: 2 = loose, 10 = firm */
 #define WOBBLES    3.0f   /* spring: wobbles per trip */
 
-/* Motion curves: u = trip progress 0..1 → glow position 0..1 (spring overshoots). */
-float ease_linear(float u) { return u; }
-float ease_in_out(float u) { return u * u * (3 - 2 * u); }   /* smoothstep */
+/* Motion curves, fixed point: u = trip progress 0..FX_ONE → glow position 0..FX_ONE
+ * (spring overshoots). Integer only, so no soft-float library is linked. */
+int32_t ease_linear(int32_t u) { return u; }
+int32_t ease_in_out(int32_t u)                                  /* smoothstep */
+{
+	int32_t uu = u * u / FX_ONE;                                /* <= FX_ONE: no overflow */
+
+	return uu * (3 * FX_ONE - 2 * u) / FX_ONE;
+}
 /* ponytail: soft-float expf/cosf add ~5 KB flash on M0+ (only linked if ease_spring is used);
- * swap for a lookup table if space runs out */
-float ease_spring(float u) { return 1 - expf(-DAMPING * u) * cosf(WOBBLES * 2 * 3.14159f * u); }
+ * swap for a lookup table if it is ever needed */
+int32_t ease_spring(int32_t u)
+{
+	float f = (float)u / FX_ONE;
+
+	return (int32_t)(FX_ONE * (1 - expf(-DAMPING * f) * cosf(WOBBLES * 2 * 3.14159f * f)));
+}
 
 static const struct device *const strip = DEVICE_DT_GET(STRIP_NODE);
 static struct led_rgb pixels[NUM_LEDS];
@@ -57,8 +68,8 @@ void bounce_run(struct bounce_cfg c)
 
 	for (int trip = 0; trip < 2; trip++) {                       /* 0 = out, 1 = back */
 		for (int s = 0; s <= steps; s++) {
-			float e = c.ease((float)s / steps);
-			int pos = trip ? (1 - e) * span : e * span;          /* glow center */
+			int32_t e = c.ease(s * FX_ONE / steps);
+			int pos = (trip ? FX_ONE - e : e) * span / FX_ONE;   /* glow center */
 
 			/* refill every frame: led_strip_update_rgb() may overwrite pixels */
 			for (int i = 0; i < NUM_LEDS; i++) {
@@ -95,19 +106,20 @@ static int battery_lit(int pct)
 	return (CLAMP(pct, 0, 100) * NUM_LEDS + 99) / 100;
 }
 
-/* b = 0..1, squared so fades look even to the eye */
-static struct led_rgb dim(struct led_rgb c, float b)
+/* b = 0..FX_ONE, squared so fades look even to the eye */
+static struct led_rgb dim(struct led_rgb c, int32_t b)
 {
-	b *= b;
-	return (struct led_rgb){ .r = c.r * b, .g = c.g * b, .b = c.b * b };
+	b = b * b / FX_ONE;
+	return (struct led_rgb){ .r = c.r * b / FX_ONE, .g = c.g * b / FX_ONE,
+				 .b = c.b * b / FX_ONE };
 }
 
 /* One frame: LEDs below `lit` solid; LED i above that at (p - i) clamped to 0..1, times `fade`.
- * p = fill front position, in LEDs. */
-static void gauge_frame(struct led_rgb c, int lit, float p, float fade)
+ * p = fill front position in LEDs and fade = 0..1, both in FX_ONE units. */
+static void gauge_frame(struct led_rgb c, int lit, int32_t p, int32_t fade)
 {
 	for (int i = 0; i < NUM_LEDS; i++) {
-		pixels[i] = i < lit ? c : dim(c, CLAMP(p - i, 0.0f, 1.0f) * fade);
+		pixels[i] = i < lit ? c : dim(c, CLAMP(p - i * FX_ONE, 0, FX_ONE) * fade / FX_ONE);
 	}
 	led_strip_update_rgb(strip, pixels, NUM_LEDS);
 	k_msleep(FRAME_MS);
@@ -124,12 +136,13 @@ void battery_charging(int pct, struct led_rgb color)
 	int n = CHG_FILL_MS / FRAME_MS;
 
 	for (int s = 0; s <= n; s++) {      /* fill: front eases from current level to the top */
-		gauge_frame(color, lit, lit + ease_in_out((float)s / n) * (NUM_LEDS - lit), 1);
+		gauge_frame(color, lit, lit * FX_ONE + ease_in_out(s * FX_ONE / n) * (NUM_LEDS - lit),
+			    FX_ONE);
 	}
 	k_msleep(CHG_HOLD_MS);
 	n = CHG_FADE_MS / FRAME_MS;
 	for (int s = 0; s <= n; s++) {      /* fade the added LEDs back out, ready to repeat */
-		gauge_frame(color, lit, NUM_LEDS, 1 - ease_in_out((float)s / n));
+		gauge_frame(color, lit, NUM_LEDS * FX_ONE, FX_ONE - ease_in_out(s * FX_ONE / n));
 	}
 }
 

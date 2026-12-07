@@ -36,7 +36,7 @@ void update_color(struct led_rgb colors[static NUM_LEDS]);   // one color per LE
 struct bounce_cfg {
 	struct led_rgb color;           /* default: white (200) */
 	const struct led_rgb *colors;   /* optional: one color per LED (NUM_LEDS entries), replaces .color */
-	float (*ease)(float u);         /* default: ease_in_out */
+	int32_t (*ease)(int32_t u);     /* default: ease_in_out */
 	uint16_t ms;                    /* one-way trip time, default: 1000 */
 };
 
@@ -47,11 +47,13 @@ void bounce_run(struct bounce_cfg c);   // blocking, 2 × .ms; call through boun
  *         LED_HEX(0xFF0000), LED_HEX(0xFFFF00), LED_HEX(0x00FF00), LED_HEX(0x0000FF) }); */
 #define bounce(...) bounce_run((struct bounce_cfg){ __VA_ARGS__ })
 
-/* Motion curves for .ease: u = trip progress 0..1 → position 0..1 (spring overshoots).
- * ease_spring pulls in ~5 KB of soft-float math. */
-float ease_linear(float u);
-float ease_in_out(float u);
-float ease_spring(float u);
+/* Motion curves for .ease, fixed point (no FPU on the G030, soft float costs ~2.5 KB):
+ * u = trip progress 0..FX_ONE → position 0..FX_ONE (spring overshoots past FX_ONE).
+ * ease_spring still uses expf/cosf internally (~5 KB, only linked if used). */
+#define FX_ONE 1024
+int32_t ease_linear(int32_t u);
+int32_t ease_in_out(int32_t u);
+int32_t ease_spring(int32_t u);
 
 /* ---- 6. Case status patterns (non-blocking) ------------------------------------------ */
 

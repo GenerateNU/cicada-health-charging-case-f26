@@ -103,13 +103,7 @@ static void debug_frame(int ret)
 	       why[w], frame[1], frame[2] * 25, frame[3],
 	       frame[3] < ARRAY_SIZE(chg_names) ? chg_names[frame[3]] : "?",
 	       frame[4], frame[4] < ARRAY_SIZE(ble_names) ? ble_names[frame[4]] : "?",
-	       frame[5], frame[6]);
-	if (ret == 0 && frame[5]) {
-		printk("UART FRAME errors:%s%s%s%s%s\n",
-		       (frame[5] & ERR_AFE) ? " AFE" : "", (frame[5] & ERR_FLASH) ? " FLASH" : "",
-		       (frame[5] & ERR_PMIC) ? " PMIC(->CHG_ERROR)" : "",
-		       (frame[5] & ERR_BLE) ? " BLE" : "", (frame[5] & ERR_WDT_RESET) ? " WDT_RESET" : "");
-	}
+	       frame[5], frame[6]);     /* err bits: ERR_* in uart.h (ERR_PMIC -> CHG_ERROR) */
 }
 #else
 static inline void debug_rx(const uint8_t *b, uint32_t n) { ARG_UNUSED(b); ARG_UNUSED(n); }
