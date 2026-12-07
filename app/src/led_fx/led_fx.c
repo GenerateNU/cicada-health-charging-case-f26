@@ -4,7 +4,8 @@
  * (worldsemi,ws2812-spi on SPI1, see boards/cicada/chg_case/chg_case.dts).
  *
  * Note: SPI1 runs half-duplex TX-only (duplex = <SPI_HALF_DUPLEX> in chg_case.dts).
- * Full-duplex hangs waiting for RXNE because no SCK pin is assigned; PA1 stays DEV_SENSE.
+ * Full-duplex hangs waiting for RXNE because no SCK pin is assigned. PA1 stays unassigned
+ * (DEV_SENSE_N on the PCB, unused).
  */
 #include <math.h>
 #include <stdlib.h>

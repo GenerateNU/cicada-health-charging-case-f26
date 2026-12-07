@@ -36,7 +36,6 @@
 				     * long from the first frame before CHARGE/CLEAN */
 #define UV_CLEAN_TIME_S     120
 #define ERROR_HOLD_S        120     /* ERROR -> IDLE; not for the lid error (see error_run) */
-#define ERROR_MIN_SHOW_MS   3000    /* ERROR: red stays at least this long before removal -> IDLE */
 
 /* Charge current (chg_imon_ua) backup checks, CONNECT/CHARGE. UART frames are the
  * primary source for charging/full/error; current only backs them up.
@@ -145,10 +144,8 @@ static struct {
 	uint8_t batt;                       /* last enum batt_level from a frame */
 	bool got_frame;                     /* CONNECT: a valid frame has arrived (Bluetooth state known) */
 	int64_t first_frame_at;             /* CONNECT: k_uptime_get() of the first frame, for BLUE_HOLD_MS */
-	int64_t err_at;                     /* k_uptime_get() at ERROR entry, for ERROR_MIN_SHOW_MS */
 	const struct smf_state *pending;    /* CONNECT: next state, waiting out BLUE_HOLD_MS */
 	bool uv_on;
-	bool block_reconnect;               /* after an ERROR timeout: wait for removal first */
 	uint8_t n_zero, n_over, n_err;      /* CONNECT/CHARGE: consecutive polls in each band */
 	uint8_t n_src;                      /* CONNECT/CHARGE/CLEAN: consecutive polls, no source */
 	uint32_t last_frame_ms;             /* k_uptime_get_32() of the last valid frame */
@@ -283,17 +280,6 @@ static bool imon_guard(void)
 	return false;
 }
 
-/* Device gone: the removal event, or a poll that finds it absent (backup in case the
- * debounced EVT_DEVICE_REMOVED was dropped on a full queue). Never with SKIP_IDLE_GATE. */
-static bool device_gone(void)
-{
-	if (SKIP_IDLE_GATE) {
-		return false;
-	}
-	return sm.evt.id == EVT_DEVICE_REMOVED ||
-	       (sm.evt.id == EVT_POLL && !device_is_present());
-}
-
 /* ---- IDLE -------------------------------------------------------------------------- */
 
 static void idle_entry(void *o)
@@ -303,31 +289,13 @@ static void idle_entry(void *o)
 	chg_set(false);
 	led_set(LED_PAT_OFF);
 	sm.err = CASE_ERR_NONE;
-	if (SKIP_IDLE_GATE || (device_is_present() && !sm.block_reconnect)) {
-		event_post(EVT_DEVICE_DETECTED, 0);     /* already in: go straight to CONNECT */
-	}
 }
 
+/* No presence pin: leave on the first poll with a USB-C source (SKIP_IDLE_GATE: any
+ * event). CONNECT then finds out from frames whether a retainer is there. */
 static enum smf_state_result idle_run(void *o)
 {
-	if (SKIP_IDLE_GATE) {       /* bench: no presence / USB-C / reconnect gate */
-		printk("IDLE: gate skipped (presence %d, usbc %d mA)\n",
-		       device_is_present(), sm.usbc_ma);
-		go(STATE_CONNECT);
-		return SMF_EVENT_HANDLED;
-	}
-	if (device_gone()) {        /* poll check too: a dropped REMOVED can't leave it stuck */
-		sm.block_reconnect = false;
-		return SMF_EVENT_HANDLED;
-	}
-	if (sm.block_reconnect || !device_is_present()) {
-		return SMF_EVENT_HANDLED;
-	}
-	/* Leave only with a USB-C source. DEVICE_DETECTED: read it now (the cached value may
-	 * be stale, or 0 before the first poll). EVT_POLL: poll_read() just read it; this is
-	 * the retry for a cable plugged in after the wearable was seated. */
-	if ((sm.evt.id == EVT_DEVICE_DETECTED && usbc_max_ma() > 0) ||
-	    (sm.evt.id == EVT_POLL && sm.usbc_ma > 0)) {
+	if (SKIP_IDLE_GATE || (sm.evt.id == EVT_POLL && sm.usbc_ma > 0)) {
 		go(STATE_CONNECT);
 	}
 	return SMF_EVENT_HANDLED;
@@ -383,14 +351,9 @@ static void connect_advance(enum case_state next)
 
 static enum smf_state_result connect_run(void *o)
 {
-	/* evt: 3 DETECTED, 4 REMOVED, 5 FRAME, 6 STATE_TIMEOUT, 7 LINK_TIMEOUT, 8 POLL */
+	/* evt: 1 LID_OPENED, 2 LID_CLOSED, 3 FRAME, 4 STATE_TIMEOUT, 5 LINK_TIMEOUT, 6 POLL */
 	CTRACE("run: evt %u arg %u, frame %d, pend %d", sm.evt.id, sm.evt.arg,
 	       sm.got_frame, sm.pending ? (int)(sm.pending - states) : -1);
-	if (device_gone()) {        /* REMOVED, or a poll finds it absent (dropped REMOVED) */
-		CTRACE("gone -> REMOVED_EARLY");
-		fail(CASE_ERR_REMOVED_EARLY);
-		return SMF_EVENT_HANDLED;
-	}
 	switch (sm.evt.id) {
 	case EVT_FRAME:
 		timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
@@ -500,10 +463,6 @@ static void charge_imon(void)
 
 static enum smf_state_result charge_run(void *o)
 {
-	if (device_gone()) {        /* DEV_SENSE; charge_imon() keeps the IMON+silence backup */
-		fail(CASE_ERR_REMOVED_EARLY);
-		return SMF_EVENT_HANDLED;
-	}
 	switch (sm.evt.id) {
 	case EVT_FRAME:
 		timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
@@ -533,7 +492,7 @@ static enum smf_state_result charge_run(void *o)
 
 static void uv_try_start(void)
 {
-	if (!sm.uv_on && lid_is_closed() && device_is_present()) {
+	if (!sm.uv_on && lid_is_closed()) {
 		uv_set(true);
 		sm.uv_on = true;
 		timer_start(&state_timer, &state_gen, K_SECONDS(UV_CLEAN_TIME_S));
@@ -544,7 +503,7 @@ static void clean_entry(void *o)
 {
 	sm.cur = STATE_CLEAN;
 	sm.uv_on = false;
-	chg_set(true);              /* stays on until removal; presence comes from DEV_SENSE */
+	chg_set(true);              /* stays on through DONE */
 	imon_start();
 	led_set(LED_PAT_CLEANING);
 	uv_try_start();             /* lid open: wait for EVT_LID_CLOSED */
@@ -552,10 +511,6 @@ static void clean_entry(void *o)
 
 static enum smf_state_result clean_run(void *o)
 {
-	if (device_gone()) {        /* REMOVED, or a poll finds it absent (dropped REMOVED) */
-		go(STATE_IDLE);
-		return SMF_EVENT_HANDLED;
-	}
 	switch (sm.evt.id) {
 	case EVT_LID_CLOSED:
 		uv_try_start();
@@ -594,17 +549,14 @@ static void clean_exit(void *o)
 static void done_entry(void *o)
 {
 	sm.cur = STATE_DONE;
-	chg_set(true);              /* already on from CLEAN; stays on until removal */
+	chg_set(true);              /* already on from CLEAN */
 	imon_start();
 	led_set(LED_PAT_READY);
 }
 
+/* No presence pin, so no removal check here yet: DONE holds until reset. */
 static enum smf_state_result done_run(void *o)
 {
-	if (device_gone()) {
-		go(STATE_IDLE);
-		return SMF_EVENT_HANDLED;
-	}
 	if (sm.evt.id == EVT_POLL) {
 		(void)(src_guard() || imon_guard());
 	} else if (sm.evt.id == EVT_FRAME && sm.evt.chg == CHG_ERROR) {
@@ -640,9 +592,8 @@ static void error_entry(void *o)
 		}
 	}
 	led_set(LED_PAT_ERROR);
-	sm.err_at = k_uptime_get();
 	/* No hold timer for init failure (stays until reset) or the lid error (clears on
-	 * lid close or device removal only, see error_run). */
+	 * lid close only, see error_run). */
 	if (sm.err != CASE_ERR_INIT && sm.err != CASE_ERR_LID_OPEN_DURING_UV) {
 		timer_start(&state_timer, &state_gen, K_SECONDS(ERROR_HOLD_S));
 	}
@@ -653,35 +604,18 @@ static enum smf_state_result error_run(void *o)
 	if (sm.err == CASE_ERR_INIT) {
 		return SMF_EVENT_HANDLED;
 	}
-	/* Output still on (lid/link error): removal cuts it at once, without waiting out
-	 * ERROR_MIN_SHOW_MS. Otherwise the guards keep running; a trip re-enters ERROR with
-	 * the new fault (OVERCURRENT/IMON/NO_SOURCE), whose entry cuts the output. */
-	if (chg_is_on()) {
-		if (device_gone()) {
-			chg_set(false);
-		} else if (sm.evt.id == EVT_POLL && (src_guard() || imon_guard())) {
-			return SMF_EVENT_HANDLED;
-		}
-	}
-	/* Every other error: device gone -> IDLE, but only once red has shown for
-	 * ERROR_MIN_SHOW_MS (a removal-caused error would otherwise flash red for one poll).
-	 * A removal ignored before then is caught by the next poll after it. It is already
-	 * out, so nothing to block (and IDLE won't see this removal event to clear the flag). */
-	if (device_gone() && k_uptime_get() - sm.err_at >= ERROR_MIN_SHOW_MS) {
-		sm.block_reconnect = false;
-		go(STATE_IDLE);
+	/* Output still on (lid/link error): the guards keep running; a trip re-enters ERROR
+	 * with the new fault (OVERCURRENT/IMON/NO_SOURCE), whose entry cuts the output. */
+	if (chg_is_on() && sm.evt.id == EVT_POLL && (src_guard() || imon_guard())) {
 		return SMF_EVENT_HANDLED;
 	}
 	if (sm.err == CASE_ERR_LID_OPEN_DURING_UV) {
-		/* No timeout: a timeout would leave the device uncleaned until reseated.
-		 * Lid closed -> CLEAN restarts a full UV cycle; device already gone (inside
-		 * ERROR_MIN_SHOW_MS) -> nothing to clean. */
+		/* No timeout: a timeout would leave the device uncleaned. Lid closed -> CLEAN
+		 * restarts a full UV cycle. */
 		if (sm.evt.id == EVT_LID_CLOSED) {
-			go(device_is_present() ? STATE_CLEAN : STATE_IDLE);
+			go(STATE_CLEAN);
 		}
 	} else if (timeout_is(EVT_STATE_TIMEOUT, state_gen)) {
-		/* don't restart charging a device that just faulted until it's taken out */
-		sm.block_reconnect = device_is_present();
 		go(STATE_IDLE);
 	}
 	return SMF_EVENT_HANDLED;

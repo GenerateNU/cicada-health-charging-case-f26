@@ -12,10 +12,6 @@ enum event_id {
 	/* lid_sense.c (debounced PA0, posted from a timer ISR via main.c's lid_changed) */
 	EVT_LID_OPENED,
 	EVT_LID_CLOSED,
-	/* hw.c (debounced PA1) */
-	EVT_DEVICE_DETECTED,
-	EVT_DEVICE_REMOVED,
-
 	/* uart.c (UART thread): one valid frame; .chg = enum charge_state,
 	 * .batt = enum batt_level, .ble = enum ble_state */
 	EVT_FRAME,

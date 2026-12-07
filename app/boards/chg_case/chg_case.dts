@@ -27,7 +27,7 @@
 	zephyr,user{
 		/* Active level = what the code reads/writes as 1: lid closed / device present / output on. */
 		lid-hall-gpios = <&gpioa 0 GPIO_ACTIVE_LOW>; // PIN 7, LID_HALL_N (0V = closed)
-		dev-sense-gpios = <&gpioa 1 GPIO_ACTIVE_LOW>; // PIN 8, DEV_SENSE_N (0V = device present)
+		/* PA1 (PIN 8) = DEV_SENSE_N on the PCB: not used, presence comes from UART frames */
 		uv-en-gpios = <&gpioa 11 GPIO_ACTIVE_HIGH>; // PA11, UV_PWM (3V3 = UV drivers on; Q1 also cuts UV with the lid open)
 		usb-flt-gpios = <&gpioa 4 GPIO_ACTIVE_HIGH>; // PIN 9, USB_FLT_N (0V = fault)
 		chg-en-gpios = <&gpiob 0 GPIO_ACTIVE_HIGH>; // PIN 15, EFUSE_CHG_EN (0V = disabled)

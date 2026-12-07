@@ -10,7 +10,8 @@ Zephyr firmware for the Cicada charging-case main board (CHG_CASE, STM32G030F6P6
 | Status LEDs, 4× WS2812B (`led_fx`) | PA7 (SPI1 MOSI) | ✅ |
 | Charge enable (5 V on J5, `chg_pins`) | PB0 | ✅ |
 | Charge current (CHG_IMON, ADC, `chg_pins`) | PA12 | ✅ rough, see [Charge pins](#charge-pins-chg_pins) |
-| Lid Hall, device sense, faults | PA0, PA1, PB3, PA4 | in devicetree, not used yet |
+| Lid Hall, faults | PA0, PB3, PA4 | in devicetree, not used yet |
+| Device sense (DEV_SENSE_N) | PA1 | removed from firmware: presence comes from retainer UART frames |
 | UV-C PWM, retainer UART, USB-C CC | PA11, PB7, PA5/PA6 | not started |
 
 ## Setup
@@ -161,7 +162,7 @@ Measured with a meter in series with a resistive load on J5. LED state during ea
 ## To-do
 
 - [ ] Lid Hall interlock (PA0) plus UV-C PWM (PA11, TIM1_CH4) with a cleaning timer
-- [ ] Only enable charging when DEV_SENSE (PA1) sees the retainer
+- [ ] Detect the retainer from its UART frames (DEV_SENSE_N on PA1 is not used)
 - [ ] Handle CHG_FLT_N (PB3) and USB_FLT_N (PA4) faults
 - [ ] Retainer status over CHG_RX (USART1 RX, PB7), for "charge complete"
 - [ ] USB-C CC1/CC2 sense on the ADC (PA5/PA6)

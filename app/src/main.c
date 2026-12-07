@@ -29,10 +29,10 @@ int main(void)
 
 	printk("--------- BOOTING CHARGING CASE ---------\n");
 
-	/* UV (PA11) and presence first: lid_sense's ISR uses uv_set(). */
-	printk("HW: initializing presence/UV GPIO...\n");
+	/* UV (PA11) first: lid_sense's ISR uses uv_set(). */
+	printk("HW: initializing UV GPIO...\n");
 	if (hw_init() != 0) {
-		printk("HW: presence/UV GPIO init failed\n");
+		printk("HW: UV GPIO init failed\n");
 		init_ok = false;
 	} else {
 		printk("HW: OK\n");
