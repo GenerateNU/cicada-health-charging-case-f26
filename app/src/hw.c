@@ -40,7 +40,8 @@ static struct gpio_callback dev_cb;
  * the first debounce after boot then reports a present device. */
 static bool dev_present_reported;
 
-bool device_is_present(void) { return gpio_pin_get_dt(&dev) == 1; }
+// bool device_is_present(void) { return gpio_pin_get_dt(&dev) == 0; }
+bool device_is_present(void) { return lid_is_closed(); }
 
 /* UV STUB: the UV light can't work yet, so uv_set() only records the request in a flag
  * and never drives PA11 (it stays low from uv_early_off()/hw_init()). Set UV_HW_ENABLED

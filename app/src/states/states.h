@@ -16,6 +16,25 @@
  */
 #define SKIP_CLEAN 1
 
+/* CONNECT BYPASS: every transition to CONNECT goes straight to CHARGE, so there is no
+ * Bluetooth-state LED and no BLUE_HOLD_MS wait. CHARGE still needs frames: no valid
+ * frame for LINK_TIMEOUT_S -> CASE_ERR_LINK_TIMEOUT. Set to 0 to bring CONNECT back. */
+#define SKIP_CONNECT 0
+
+/* IDLE GATE BYPASS (bench only): IDLE leaves on the first event without waiting for
+ * PA1 presence, a USB-C rating > 0, or removal after an error. The device is then
+ * treated as always present (no REMOVED / removed-early from PA1) and the USB-C
+ * no-source guard is off. Charge output turns on even with nothing seated. UV still
+ * needs real presence. Errors return to IDLE only via ERROR_HOLD_S, then retry.
+ * Set to 0 for normal behavior. */
+#define SKIP_IDLE_GATE 1
+
+/* LISTEN ONLY (debug): the state machine never runs, so charging and UV stay off and
+ * the debug console (USART2) shows only what the retainer sends on USART1: the
+ * UART RX / UART FRAME lines from uart.c, logged even with UART_DEBUG 0.
+ * Set to 0 for normal operation. */
+#define LISTEN_ONLY 0
+
 /* Case state machine (Zephyr SMF, flat). Inputs arrive only as events (events.h)
  * on one queue; sm_run() is the single consumer and the only code that changes state. */
 

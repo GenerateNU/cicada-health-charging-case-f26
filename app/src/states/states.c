@@ -29,7 +29,7 @@
 /* ---- Tunables: timing, poll interval, current thresholds ---------------------------- */
 
 #define CONNECT_TIMEOUT_S   60      /* CONNECT: valid frames but no "charging" */
-#define LINK_TIMEOUT_S      30      /* CONNECT/CHARGE: no valid frame at all */
+#define LINK_TIMEOUT_S      90      /* CONNECT/CHARGE: no valid frame at all */
 #define BLUE_HOLD_MS        2000    /* CONNECT: Bluetooth state (blue) shows at least this
 				     * long from the first frame before CHARGE/CLEAN */
 #define UV_CLEAN_TIME_S     120
@@ -57,6 +57,16 @@
  * IDLE never leaves without a source; CONNECT/CHARGE/CLEAN fail after SRC_CONFIRM polls
  * in a row of 0 or -EIO. */
 #define SRC_CONFIRM         3
+
+/* DEBUG: 1 = trace every CONNECT function call (entry, each event, guards, Bluetooth LED,
+ * advance/hold, timeouts, exit) as "[uptime ms] CONN ...". 0 = quiet. */
+#define CONNECT_DEBUG       1
+
+#define CTRACE(fmt, ...) do { \
+	if (CONNECT_DEBUG) { \
+		printk("[%u] CONN " fmt "\n", k_uptime_get_32(), ##__VA_ARGS__); \
+	} \
+} while (0)
 
 /* ---- Event queue ------------------------------------------------------------------- */
 
@@ -144,13 +154,18 @@ static struct {
 	int32_t imon_ua;                    /* last EVT_POLL: charge current, 0 while off, <0 err */
 } sm;
 
-/* SKIP_CLEAN is in states.h (main.c uses it too). */
+/* SKIP_CLEAN, SKIP_CONNECT and SKIP_IDLE_GATE are in states.h (main.c uses SKIP_CLEAN too). */
 
 static void go(enum case_state next)
 {
 	if (SKIP_CLEAN && next == STATE_CLEAN) {
 		printk("State: CLEAN skipped (UV disabled)\n");
 		next = STATE_DONE;
+	}
+	if (SKIP_CONNECT && next == STATE_CONNECT) {
+		printk("State: CONNECT skipped\n");
+		sm.batt = BATT_LEVEL_0;     /* CONNECT entry would have reset it */
+		next = STATE_CHARGE;
 	}
 	printk("State: %s -> %s\n", names[sm.cur], names[next]);
 	sm.next = next;
@@ -224,6 +239,9 @@ static int32_t over_limit_ua(void)
  * Returns true if the state was failed. */
 static bool src_guard(void)
 {
+	if (SKIP_IDLE_GATE) {
+		return false;
+	}
 	if (confirm(&sm.n_src, sm.usbc_ma <= 0, SRC_CONFIRM)) {
 		printk("USBC: no source (%d) for %d polls\n", sm.usbc_ma, SRC_CONFIRM);
 		chg_set(false);                         /* now, not only in exit/ERROR entry */
@@ -257,9 +275,12 @@ static bool imon_guard(void)
 }
 
 /* Device gone: the removal event, or a poll that finds it absent (backup in case the
- * debounced EVT_DEVICE_REMOVED was dropped on a full queue). */
+ * debounced EVT_DEVICE_REMOVED was dropped on a full queue). Never with SKIP_IDLE_GATE. */
 static bool device_gone(void)
 {
+	if (SKIP_IDLE_GATE) {
+		return false;
+	}
 	return sm.evt.id == EVT_DEVICE_REMOVED ||
 	       (sm.evt.id == EVT_POLL && !device_is_present());
 }
@@ -273,13 +294,19 @@ static void idle_entry(void *o)
 	chg_set(false);
 	led_set(LED_PAT_OFF);
 	sm.err = CASE_ERR_NONE;
-	if (device_is_present() && !sm.block_reconnect) {
+	if (SKIP_IDLE_GATE || (device_is_present() && !sm.block_reconnect)) {
 		event_post(EVT_DEVICE_DETECTED, 0);     /* already in: go straight to CONNECT */
 	}
 }
 
 static enum smf_state_result idle_run(void *o)
 {
+	if (SKIP_IDLE_GATE) {       /* bench: no presence / USB-C / reconnect gate */
+		printk("IDLE: gate skipped (presence %d, usbc %d mA)\n",
+		       device_is_present(), sm.usbc_ma);
+		go(STATE_CONNECT);
+		return SMF_EVENT_HANDLED;
+	}
 	if (device_gone()) {        /* poll check too: a dropped REMOVED can't leave it stuck */
 		sm.block_reconnect = false;
 		return SMF_EVENT_HANDLED;
@@ -310,6 +337,7 @@ static void connect_entry(void *o)
 	timer_start(&state_timer, &state_gen, K_SECONDS(CONNECT_TIMEOUT_S));
 	timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
 	imon_start();                               /* current > 0 = seated and drawing */
+	CTRACE("entry: chg on, gen s%u l%u", state_gen, link_gen);
 }
 
 /* CONNECT, every valid frame: LED shows the wearable's Bluetooth state, solid blue if
@@ -320,6 +348,8 @@ static void connect_show_ble(uint8_t ble)
 	bool connected = ble == BLE_CONNECTED || ble == BLE_TRANSFERRING ||
 			 ble == BLE_TRANSFER_COMPLETE;
 
+	CTRACE("show_ble %u: %s%s", ble, connected ? "solid" : "blink",
+	       sm.got_frame ? "" : ", 1st");
 	if (!sm.got_frame) {
 		sm.got_frame = true;
 		sm.first_frame_at = k_uptime_get();
@@ -333,6 +363,7 @@ static void connect_advance(enum case_state next)
 {
 	int64_t left = BLUE_HOLD_MS - (k_uptime_get() - sm.first_frame_at);
 
+	CTRACE("advance %s: hold %d ms", names[next], (int)left);
 	if (left <= 0) {
 		go(next);
 		return;
@@ -343,7 +374,11 @@ static void connect_advance(enum case_state next)
 
 static enum smf_state_result connect_run(void *o)
 {
+	/* evt: 3 DETECTED, 4 REMOVED, 5 FRAME, 6 STATE_TIMEOUT, 7 LINK_TIMEOUT, 8 POLL */
+	CTRACE("run: evt %u arg %u, frame %d, pend %d", sm.evt.id, sm.evt.arg,
+	       sm.got_frame, sm.pending ? (int)(sm.pending - states) : -1);
 	if (device_gone()) {        /* REMOVED, or a poll finds it absent (dropped REMOVED) */
+		CTRACE("gone -> REMOVED_EARLY");
 		fail(CASE_ERR_REMOVED_EARLY);
 		return SMF_EVENT_HANDLED;
 	}
@@ -352,20 +387,28 @@ static enum smf_state_result connect_run(void *o)
 		timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
 		sm.batt = sm.evt.batt;
 		sm.last_frame_ms = k_uptime_get_32();
+		CTRACE("frame: chg %u batt %u ble %u", sm.evt.chg, sm.evt.batt, sm.evt.ble);
 		connect_show_ble(sm.evt.ble);
 		if (sm.evt.chg == CHG_CHARGING) {
 			connect_advance(STATE_CHARGE);
 		} else if (sm.evt.chg == CHG_FULL) {
 			connect_advance(STATE_CLEAN);     /* already full: skip CHARGE */
 		} else if (sm.evt.chg == CHG_ERROR) {
+			CTRACE("chg err -> WEARABLE");
 			fail(CASE_ERR_WEARABLE);
+		} else {
+			CTRACE("not charging");
 		}
 		break;
 	case EVT_POLL:
+		CTRACE("poll: %d mA, %d uA, n %u/%u/%u", sm.usbc_ma, (int)sm.imon_ua,
+		       sm.n_src, sm.n_err, sm.n_over);
 		if (src_guard() || imon_guard()) {
+			CTRACE("guard: %s", sm.cur == STATE_CONNECT ? "imon err" : "fail");
 			break;
 		}
 		if (sm.imon_ua > 0 && sm.got_frame && !sm.pending) {
+			CTRACE("imon>0 -> CHARGE");
 			/* Above the noise floor: seated and drawing. A presence signal only: it
 			 * does not touch the LED (Bluetooth state is unknown without a frame), and
 			 * counts as "charging" only once a frame has also arrived, since UART is
@@ -376,15 +419,22 @@ static enum smf_state_result connect_run(void *o)
 	case EVT_STATE_TIMEOUT:
 		if (timeout_is(EVT_STATE_TIMEOUT, state_gen)) {
 			if (sm.pending) {
+				CTRACE("hold done");
 				go(sm.pending - states);
 			} else {
+				CTRACE("-> CHARGE_NOT_STARTED");
 				fail(CASE_ERR_CHARGE_NOT_STARTED);
 			}
+		} else {
+			CTRACE("stale s%u", state_gen);
 		}
 		break;
 	case EVT_LINK_TIMEOUT:
 		if (timeout_is(EVT_LINK_TIMEOUT, link_gen)) {
+			CTRACE("-> LINK_TIMEOUT");
 			fail(CASE_ERR_LINK_TIMEOUT);
+		} else {
+			CTRACE("stale l%u", link_gen);
 		}
 		break;
 	}
@@ -402,6 +452,9 @@ static void timers_exit(void *o)
 static void charging_exit(void *o)
 {
 	timers_stop();
+	if (sm.cur == STATE_CONNECT) {
+		CTRACE("exit -> %s", names[sm.next]);
+	}
 	if (!(sm.cur == STATE_CONNECT && sm.next == STATE_CHARGE)) {
 		chg_set(false);
 	}
@@ -610,6 +663,14 @@ static const struct smf_state states[STATE_COUNT] = {
 
 void sm_run(bool init_ok)
 {
+	if (LISTEN_ONLY) {
+		/* Charge output and UV were left off by init and are never turned on. Events
+		 * are drained (else every frame logs "queue full") and dropped. */
+		printk("LISTEN_ONLY: charging off, state machine off, logging retainer RX only\n");
+		while (1) {
+			k_msgq_get(&event_q, &sm.evt, K_FOREVER);
+		}
+	}
 	if (init_ok) {
 		printk("State machine started in IDLE\n");
 		sm.cur = STATE_IDLE;

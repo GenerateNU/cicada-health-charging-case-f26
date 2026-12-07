@@ -14,9 +14,16 @@
 #include <zephyr/sys/ring_buffer.h>
 #include "uart.h"
 #include "events.h"
+#include "states.h"
+
+/* DEBUG: 1 = printk everything from the retainer: raw RX bytes, every decoded frame
+ * (valid or not, with the reason), and bytes dropped on a full ring buffer.
+ * 0 = quiet. Adds console traffic on every frame. */
+#define UART_DEBUG        1
+#define UART_LOG          (UART_DEBUG || LISTEN_ONLY)   /* LISTEN_ONLY: states.h */
 
 #define RX_RING_SIZE      32    /* > 4 frames; the thread drains it well within one frame time */
-#define UART_STACK_SIZE   512
+#define UART_STACK_SIZE   (UART_LOG ? 768 : 512)    /* printk needs the extra room */
 #define UART_PRIORITY     4     /* above the state machine (5): frames are parsed promptly */
 
 static const struct device *const uart = DEVICE_DT_GET(DT_ALIAS(case_uart));
@@ -27,6 +34,8 @@ static K_SEM_DEFINE(rx_sem, 0, 1);  /* ISR -> thread: bytes waiting */
 /* Parser state: thread context only */
 static uint8_t frame[CASE_LINK_FRAME_LEN];
 static uint8_t frame_len;
+
+static volatile uint32_t rx_dropped;    /* UART_LOG: bytes lost on a full ring (ISR) */
 
 static void uart_isr(const struct device *dev, void *user_data)
 {
@@ -42,7 +51,11 @@ static void uart_isr(const struct device *dev, void *user_data)
 		if (n <= 0) {
 			break;
 		}
-		ring_buf_put(&rx_ring, tmp, n);     /* full: excess bytes dropped, CRC catches it */
+		uint32_t put = ring_buf_put(&rx_ring, tmp, n);  /* full: excess dropped, CRC catches it */
+
+		if (UART_LOG && put < (uint32_t)n) {
+			rx_dropped += n - put;
+		}
 	}
 	k_sem_give(&rx_sem);
 }
@@ -61,6 +74,47 @@ static int frame_check(void)
 	}
 	return 0;
 }
+
+#if UART_LOG
+static const char *const chg_names[] = { "not charging", "charging", "full", "error" };
+static const char *const ble_names[] = { "off", "advertising", "connected", "transferring",
+					 "transfer complete" };
+
+static void debug_rx(const uint8_t *b, uint32_t n)
+{
+	printk("UART RX %u B:", (unsigned)n);
+	for (uint32_t i = 0; i < n; i++) {
+		printk(" %02x", b[i]);
+	}
+	printk("\n");
+	if (rx_dropped) {
+		printk("UART RX: %u B dropped (ring full)\n", (unsigned)rx_dropped);
+		rx_dropped = 0;
+	}
+}
+
+/* frame[] is complete; ret = frame_check() */
+static void debug_frame(int ret)
+{
+	static const char *const why[] = { "ok", "bad version", "bad CRC", "value out of range" };
+	int w = ret == 0 ? 0 : ret == -ENOTSUP ? 1 : ret == -EBADMSG ? 2 : 3;
+
+	printk("UART FRAME %s: ver %u batt %u%% chg %u (%s) ble %u (%s) err 0x%02x crc %02x\n",
+	       why[w], frame[1], frame[2] * 25, frame[3],
+	       frame[3] < ARRAY_SIZE(chg_names) ? chg_names[frame[3]] : "?",
+	       frame[4], frame[4] < ARRAY_SIZE(ble_names) ? ble_names[frame[4]] : "?",
+	       frame[5], frame[6]);
+	if (ret == 0 && frame[5]) {
+		printk("UART FRAME errors:%s%s%s%s%s\n",
+		       (frame[5] & ERR_AFE) ? " AFE" : "", (frame[5] & ERR_FLASH) ? " FLASH" : "",
+		       (frame[5] & ERR_PMIC) ? " PMIC(->CHG_ERROR)" : "",
+		       (frame[5] & ERR_BLE) ? " BLE" : "", (frame[5] & ERR_WDT_RESET) ? " WDT_RESET" : "");
+	}
+}
+#else
+static inline void debug_rx(const uint8_t *b, uint32_t n) { ARG_UNUSED(b); ARG_UNUSED(n); }
+static inline void debug_frame(int ret) { ARG_UNUSED(ret); }
+#endif
 
 static void frame_emit(void)
 {
@@ -83,7 +137,10 @@ static void parse_byte(uint8_t b)
 		return;
 	}
 
-	if (frame_check() == 0) {
+	int ret = frame_check();
+
+	debug_frame(ret);
+	if (ret == 0) {
 		frame_emit();
 		frame_len = 0;
 		return;
@@ -109,6 +166,10 @@ static void uart_thread(void *p1, void *p2, void *p3)
 
 			n = ring_buf_get(&rx_ring, buf, sizeof(buf));
 			irq_unlock(key);
+
+			if (n) {
+				debug_rx(buf, n);
+			}
 
 			for (uint32_t i = 0; i < n; i++) {
 				parse_byte(buf[i]);
