@@ -58,8 +58,8 @@ enum case_error {
 	CASE_ERR_CHARGE_NOT_STARTED,    /* CONNECT: frames, but never "charging" */
 	CASE_ERR_REMOVED_EARLY,         /* device removed during CONNECT or CHARGE */
 	CASE_ERR_LINK_TIMEOUT,          /* CONNECT/CHARGE: no valid frame for LINK_TIMEOUT_S */
-	CASE_ERR_OVERCURRENT,           /* CONNECT/CHARGE: CHG_IMON above the overcurrent limit */
-	CASE_ERR_IMON,                  /* CONNECT/CHARGE: CHG_IMON ADC read failing */
+	CASE_ERR_OVERCURRENT,           /* output on (any state): CHG_IMON above the overcurrent limit */
+	CASE_ERR_IMON,                  /* output on (any state): CHG_IMON ADC read failing */
 	CASE_ERR_NO_SOURCE,             /* CONNECT/CHARGE/CLEAN: USB-C reads 0 / -EIO (bad cable/source) */
 	CASE_ERR_INIT,                  /* boot: hw/chg/usbc (and lid if !SKIP_CLEAN) init failed; latched until reset */
 };

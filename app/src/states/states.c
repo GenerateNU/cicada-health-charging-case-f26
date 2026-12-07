@@ -2,9 +2,11 @@
  * Case state machine: Zephyr SMF, flat (no parent states), one event per run.
  *
  * Safety: UV off happens in CLEAN exit, ERROR/IDLE entry, and directly in the
- * lid ISR (lid_sense.c) so it never waits on this queue. Charging (chg_pins) is on only
- * in CONNECT and CHARGE: their entry turns it on, their exit turns it off (except
- * CONNECT -> CHARGE), and every other state's entry turns it off again.
+ * lid ISR (lid_sense.c) so it never waits on this queue. Charging (chg_pins) is on from
+ * CONNECT until the retainer is removed: CONNECT/CHARGE/CLEAN/DONE entry turns it on,
+ * IDLE entry turns it off, and ERROR keeps it on only for faults that are not about
+ * power (err_keeps_output). Every state with it on runs the source + current guards on
+ * EVT_POLL, ERROR included.
  *
  * Two timers, each tagged with a generation so an expiry already queued from
  * an earlier state is ignored:
@@ -176,6 +178,13 @@ static void fail(enum case_error err)
 {
 	sm.err = err;
 	go(STATE_ERROR);
+}
+
+/* ERROR keeps the charge output on only for faults that are not about power: the lid
+ * (UV only) and a lost link. Cutting it would look like a removal to the retainer. */
+static bool err_keeps_output(enum case_error err)
+{
+	return err == CASE_ERR_LID_OPEN_DURING_UV || err == CASE_ERR_LINK_TIMEOUT;
 }
 
 /* Battery level -> CHARGE LED row */
@@ -446,16 +455,19 @@ static void timers_exit(void *o)
 	timers_stop();
 }
 
-/* CONNECT/CHARGE exit: charge output off, except CONNECT -> CHARGE, which keeps it on
- * (an EN off/on blip would restart the eFuse soft-start and brown out the wearable).
- * Every other state's entry also turns it off, so this is the second line. */
+/* CONNECT/CHARGE exit: charge output off, except toward CHARGE/CLEAN/DONE or an ERROR
+ * that keeps it (an EN off/on blip would restart the eFuse soft-start and brown out the
+ * retainer). IDLE/ERROR entry decide again, so this is the second line. */
 static void charging_exit(void *o)
 {
 	timers_stop();
 	if (sm.cur == STATE_CONNECT) {
 		CTRACE("exit -> %s", names[sm.next]);
 	}
-	if (!(sm.cur == STATE_CONNECT && sm.next == STATE_CHARGE)) {
+	bool keep = sm.next == STATE_CHARGE || sm.next == STATE_CLEAN || sm.next == STATE_DONE ||
+		    (sm.next == STATE_ERROR && err_keeps_output(sm.err));
+
+	if (!keep) {
 		chg_set(false);
 	}
 }
@@ -532,20 +544,24 @@ static void clean_entry(void *o)
 {
 	sm.cur = STATE_CLEAN;
 	sm.uv_on = false;
-	sm.n_src = 0;
-	chg_set(false);             /* presence comes from DEV_SENSE, not current */
+	chg_set(true);              /* stays on until removal; presence comes from DEV_SENSE */
+	imon_start();
 	led_set(LED_PAT_CLEANING);
 	uv_try_start();             /* lid open: wait for EVT_LID_CLOSED */
 }
 
 static enum smf_state_result clean_run(void *o)
 {
+	if (device_gone()) {        /* REMOVED, or a poll finds it absent (dropped REMOVED) */
+		go(STATE_IDLE);
+		return SMF_EVENT_HANDLED;
+	}
 	switch (sm.evt.id) {
 	case EVT_LID_CLOSED:
 		uv_try_start();
 		break;
 	case EVT_POLL:
-		src_guard();
+		(void)(src_guard() || imon_guard());
 		break;
 	case EVT_LID_OPENED:
 		if (sm.uv_on) {         /* lid_sense already cut UV in the ISR */
@@ -556,9 +572,6 @@ static enum smf_state_result clean_run(void *o)
 		if (timeout_is(EVT_STATE_TIMEOUT, state_gen)) {
 			go(STATE_DONE);
 		}
-		break;
-	case EVT_DEVICE_REMOVED:
-		go(STATE_IDLE);
 		break;
 	case EVT_FRAME:
 		if (sm.evt.chg == CHG_ERROR) {
@@ -581,7 +594,8 @@ static void clean_exit(void *o)
 static void done_entry(void *o)
 {
 	sm.cur = STATE_DONE;
-	chg_set(false);
+	chg_set(true);              /* already on from CLEAN; stays on until removal */
+	imon_start();
 	led_set(LED_PAT_READY);
 }
 
@@ -589,6 +603,12 @@ static enum smf_state_result done_run(void *o)
 {
 	if (device_gone()) {
 		go(STATE_IDLE);
+		return SMF_EVENT_HANDLED;
+	}
+	if (sm.evt.id == EVT_POLL) {
+		(void)(src_guard() || imon_guard());
+	} else if (sm.evt.id == EVT_FRAME && sm.evt.chg == CHG_ERROR) {
+		fail(CASE_ERR_WEARABLE);
 	}
 	return SMF_EVENT_HANDLED;
 }
@@ -608,9 +628,16 @@ static void error_entry(void *o)
 	uv_set(false);
 	/* Init failure: the charge GPIO may not be ready, so don't touch it. PB0 was already
 	 * driven low at PRE_KERNEL_1 (chg_pins early-off). led_set() only sets a flag and
-	 * wakes the LED thread, so it is safe either way: red shows the failure. */
+	 * wakes the LED thread, so it is safe either way: red shows the failure.
+	 * Power faults (overcurrent, CHG_ERROR, charge-not-started, IMON, removed, no source)
+	 * cut the output; the lid and link errors keep it on, with the guards still running
+	 * in error_run. */
 	if (sm.err != CASE_ERR_INIT) {
-		chg_set(false);
+		if (err_keeps_output(sm.err) && chg_is_on()) {
+			imon_start();
+		} else {
+			chg_set(false);
+		}
 	}
 	led_set(LED_PAT_ERROR);
 	sm.err_at = k_uptime_get();
@@ -625,6 +652,16 @@ static enum smf_state_result error_run(void *o)
 {
 	if (sm.err == CASE_ERR_INIT) {
 		return SMF_EVENT_HANDLED;
+	}
+	/* Output still on (lid/link error): removal cuts it at once, without waiting out
+	 * ERROR_MIN_SHOW_MS. Otherwise the guards keep running; a trip re-enters ERROR with
+	 * the new fault (OVERCURRENT/IMON/NO_SOURCE), whose entry cuts the output. */
+	if (chg_is_on()) {
+		if (device_gone()) {
+			chg_set(false);
+		} else if (sm.evt.id == EVT_POLL && (src_guard() || imon_guard())) {
+			return SMF_EVENT_HANDLED;
+		}
 	}
 	/* Every other error: device gone -> IDLE, but only once red has shown for
 	 * ERROR_MIN_SHOW_MS (a removal-caused error would otherwise flash red for one poll).
