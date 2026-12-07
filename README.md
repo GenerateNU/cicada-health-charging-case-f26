@@ -162,7 +162,7 @@ Measured with a meter in series with a resistive load on J5. LED state during ea
 ## To-do
 
 - [ ] Lid Hall interlock (PA0) plus UV-C PWM (PA11, TIM1_CH4) with a cleaning timer
-- [ ] Detect the retainer from its UART frames (DEV_SENSE_N on PA1 is not used)
+- [x] Detect the retainer from its UART frames: IDLE pulses VIN every 5 s (DEV_SENSE_N on PA1 is not used)
 - [ ] Handle CHG_FLT_N (PB3) and USB_FLT_N (PA4) faults
 - [ ] Retainer status over CHG_RX (USART1 RX, PB7), for "charge complete"
 - [ ] USB-C CC1/CC2 sense on the ADC (PA5/PA6)

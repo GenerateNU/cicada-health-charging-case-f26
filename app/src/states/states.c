@@ -8,10 +8,18 @@
  * power (err_keeps_output). Every state with it on runs the source + current guards on
  * EVT_POLL, ERROR included.
  *
+ * Presence: there is no presence pin. The retainer is "there" while valid UART frames
+ * arrive (USART1 RX is always on). IDLE pulses VIN for PROBE_ON_MS every PROBE_PERIOD_MS
+ * so a retainer that only talks on power reports in; any frame in IDLE -> CONNECT. With
+ * the output on outside CONNECT/CHARGE (CLEAN, DONE, ERROR keeping it), no frame for
+ * LINK_TIMEOUT_S means it was removed -> IDLE.
+ *
  * Two timers, each tagged with a generation so an expiry already queued from
  * an earlier state is ignored:
- *   state_timer: CONNECT charge-not-started / Bluetooth-state hold, CLEAN UV time, ERROR hold
- *   link_timer:  CONNECT/CHARGE, restarted on every valid frame
+ *   state_timer: IDLE VIN pulse end, CONNECT charge-not-started / Bluetooth-state hold,
+ *                CLEAN UV time, ERROR hold
+ *   link_timer:  every state with the output on, restarted on every valid frame;
+ *                IDLE: PROBE_PERIOD_MS between VIN probes
  * plus poll_timer (periodic, every state, never stopped): each EVT_POLL makes the main
  * thread read the USB-C source rating and, while charging is on, the charge current
  * (sm.usbc_ma / sm.imon_ua) before the state's run handler sees the event. ADC1 is
@@ -36,6 +44,14 @@
 				     * long from the first frame before CHARGE/CLEAN */
 #define UV_CLEAN_TIME_S     120
 #define ERROR_HOLD_S        120     /* ERROR -> IDLE; not for the lid error (see error_run) */
+
+/* IDLE presence probe: VIN (5 V on J5) on for PROBE_ON_MS every PROBE_PERIOD_MS. The
+ * retainer must send a frame soon after VIN appears; RX is read the whole time, so a
+ * frame after the pulse still counts. PROBE_MISS silent probes in a row = absent (only
+ * used to clear the block after an error). */
+#define PROBE_PERIOD_MS     5000
+#define PROBE_ON_MS         1000
+#define PROBE_MISS          2
 
 /* Charge current (chg_imon_ua) backup checks, CONNECT/CHARGE. UART frames are the
  * primary source for charging/full/error; current only backs them up.
@@ -149,6 +165,9 @@ static struct {
 	uint8_t n_zero, n_over, n_err;      /* CONNECT/CHARGE: consecutive polls in each band */
 	uint8_t n_src;                      /* CONNECT/CHARGE/CLEAN: consecutive polls, no source */
 	uint32_t last_frame_ms;             /* k_uptime_get_32() of the last valid frame */
+	bool heard;                         /* IDLE: a frame arrived since the last probe */
+	uint8_t n_miss;                     /* IDLE: silent probes in a row */
+	bool block_reconnect;               /* after an ERROR hold: wait until the retainer is gone */
 	int usbc_ma;                        /* last EVT_POLL: usbc_max_ma() (0/500/1500/3000, <0 err) */
 	int32_t imon_ua;                    /* last EVT_POLL: charge current, 0 while off, <0 err */
 } sm;
@@ -289,16 +308,69 @@ static void idle_entry(void *o)
 	chg_set(false);
 	led_set(LED_PAT_OFF);
 	sm.err = CASE_ERR_NONE;
+	sm.heard = true;            /* no earlier probe to count as a miss */
+	sm.n_miss = 0;
+	timer_start(&link_timer, &link_gen, K_NO_WAIT);     /* first probe now */
 }
 
-/* No presence pin: leave on the first poll with a USB-C source (SKIP_IDLE_GATE: any
- * event). CONNECT then finds out from frames whether a retainer is there. */
+/* IDLE, link_timer every PROBE_PERIOD_MS: score the last probe, then pulse VIN (needs a
+ * USB-C source unless SKIP_IDLE_GATE). The pulse ends on the state_timer. */
+static void idle_probe(void)
+{
+	timer_start(&link_timer, &link_gen, K_MSEC(PROBE_PERIOD_MS));
+	if (confirm(&sm.n_miss, !sm.heard, PROBE_MISS) && sm.block_reconnect) {
+		printk("IDLE: gone, unblocked\n");
+		sm.block_reconnect = false;
+	}
+	sm.heard = false;
+	if (!SKIP_IDLE_GATE && usbc_max_ma() <= 0) {
+		return;
+	}
+	if (POLL_LOG) {
+		printk("IDLE: probe\n");
+	}
+	chg_set(true);
+	timer_start(&state_timer, &state_gen, K_MSEC(PROBE_ON_MS));
+}
+
 static enum smf_state_result idle_run(void *o)
 {
-	if (SKIP_IDLE_GATE || (sm.evt.id == EVT_POLL && sm.usbc_ma > 0)) {
-		go(STATE_CONNECT);
+	switch (sm.evt.id) {
+	case EVT_FRAME:             /* retainer is there */
+		sm.heard = true;
+		if (sm.block_reconnect) {
+			printk("IDLE: blocked\n");
+			break;
+		}
+		go(STATE_CONNECT);      /* VIN stays on if mid-pulse: CONNECT turns it on */
+		event_post_full(&sm.evt);   /* CONNECT handles this same frame */
+		break;
+	case EVT_LINK_TIMEOUT:
+		if (timeout_is(EVT_LINK_TIMEOUT, link_gen)) {
+			idle_probe();
+		}
+		break;
+	case EVT_STATE_TIMEOUT:
+		if (timeout_is(EVT_STATE_TIMEOUT, state_gen)) {
+			chg_set(false);     /* end of the VIN pulse */
+		}
+		break;
 	}
 	return SMF_EVENT_HANDLED;
+}
+
+/* CLEAN/DONE/ERROR with the output on: frames keep the link timer going; none for
+ * LINK_TIMEOUT_S means the retainer was taken out. Returns true if it left the state. */
+static bool removal_check(void)
+{
+	if (sm.evt.id == EVT_FRAME) {
+		timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
+	} else if (timeout_is(EVT_LINK_TIMEOUT, link_gen)) {
+		printk("Retainer gone\n");
+		go(STATE_IDLE);
+		return true;
+	}
+	return false;
 }
 
 /* ---- CONNECT ----------------------------------------------------------------------- */
@@ -366,8 +438,12 @@ static enum smf_state_result connect_run(void *o)
 		} else if (sm.evt.chg == CHG_FULL) {
 			connect_advance(STATE_CLEAN);     /* already full: skip CHARGE */
 		} else if (sm.evt.chg == CHG_ERROR) {
-			CTRACE("chg err -> WEARABLE");
-			fail(CASE_ERR_WEARABLE);
+			if (CONNECT_KEEP_VBUS) {
+				CTRACE("chg err, ignored: VBUS stays on");
+			} else {
+				CTRACE("chg err -> WEARABLE");
+				fail(CASE_ERR_WEARABLE);
+			}
 		} else {
 			CTRACE("not charging");
 		}
@@ -505,12 +581,16 @@ static void clean_entry(void *o)
 	sm.uv_on = false;
 	chg_set(true);              /* stays on through DONE */
 	imon_start();
+	timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
 	led_set(LED_PAT_CLEANING);
 	uv_try_start();             /* lid open: wait for EVT_LID_CLOSED */
 }
 
 static enum smf_state_result clean_run(void *o)
 {
+	if (removal_check()) {
+		return SMF_EVENT_HANDLED;
+	}
 	switch (sm.evt.id) {
 	case EVT_LID_CLOSED:
 		uv_try_start();
@@ -551,12 +631,15 @@ static void done_entry(void *o)
 	sm.cur = STATE_DONE;
 	chg_set(true);              /* already on from CLEAN */
 	imon_start();
+	timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
 	led_set(LED_PAT_READY);
 }
 
-/* No presence pin, so no removal check here yet: DONE holds until reset. */
 static enum smf_state_result done_run(void *o)
 {
+	if (removal_check()) {
+		return SMF_EVENT_HANDLED;
+	}
 	if (sm.evt.id == EVT_POLL) {
 		(void)(src_guard() || imon_guard());
 	} else if (sm.evt.id == EVT_FRAME && sm.evt.chg == CHG_ERROR) {
@@ -587,6 +670,7 @@ static void error_entry(void *o)
 	if (sm.err != CASE_ERR_INIT) {
 		if (err_keeps_output(sm.err) && chg_is_on()) {
 			imon_start();
+			timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
 		} else {
 			chg_set(false);
 		}
@@ -606,7 +690,8 @@ static enum smf_state_result error_run(void *o)
 	}
 	/* Output still on (lid/link error): the guards keep running; a trip re-enters ERROR
 	 * with the new fault (OVERCURRENT/IMON/NO_SOURCE), whose entry cuts the output. */
-	if (chg_is_on() && sm.evt.id == EVT_POLL && (src_guard() || imon_guard())) {
+	if (chg_is_on() && (removal_check() ||
+			    (sm.evt.id == EVT_POLL && (src_guard() || imon_guard())))) {
 		return SMF_EVENT_HANDLED;
 	}
 	if (sm.err == CASE_ERR_LID_OPEN_DURING_UV) {
@@ -616,6 +701,9 @@ static enum smf_state_result error_run(void *o)
 			go(STATE_CLEAN);
 		}
 	} else if (timeout_is(EVT_STATE_TIMEOUT, state_gen)) {
+		/* don't restart charging a retainer that just faulted until it's taken out
+		 * (IDLE clears this after PROBE_MISS silent probes). A lost link is no fault. */
+		sm.block_reconnect = !err_keeps_output(sm.err);
 		go(STATE_IDLE);
 	}
 	return SMF_EVENT_HANDLED;
@@ -624,11 +712,11 @@ static enum smf_state_result error_run(void *o)
 /* ---- Table + loop ------------------------------------------------------------------ */
 
 static const struct smf_state states[STATE_COUNT] = {
-	[STATE_IDLE]    = SMF_CREATE_STATE(idle_entry,    idle_run,    NULL,        NULL, NULL),
+	[STATE_IDLE]    = SMF_CREATE_STATE(idle_entry,    idle_run,    timers_exit, NULL, NULL),
 	[STATE_CONNECT] = SMF_CREATE_STATE(connect_entry, connect_run, charging_exit, NULL, NULL),
 	[STATE_CHARGE]  = SMF_CREATE_STATE(charge_entry,  charge_run,  charging_exit, NULL, NULL),
 	[STATE_CLEAN]   = SMF_CREATE_STATE(clean_entry,   clean_run,   clean_exit,  NULL, NULL),
-	[STATE_DONE]    = SMF_CREATE_STATE(done_entry,    done_run,    NULL,        NULL, NULL),
+	[STATE_DONE]    = SMF_CREATE_STATE(done_entry,    done_run,    timers_exit, NULL, NULL),
 	[STATE_ERROR]   = SMF_CREATE_STATE(error_entry,   error_run,   timers_exit, NULL, NULL),
 };
 

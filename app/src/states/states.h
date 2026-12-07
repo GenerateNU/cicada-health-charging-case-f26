@@ -21,9 +21,9 @@
  * frame for LINK_TIMEOUT_S -> CASE_ERR_LINK_TIMEOUT. Set to 0 to bring CONNECT back. */
 #define SKIP_CONNECT 0
 
-/* IDLE GATE BYPASS (bench only): IDLE leaves on the first event without waiting for a
- * USB-C rating > 0, and the USB-C no-source guard is off. Set to 0 for normal behavior. */
-#define SKIP_IDLE_GATE 1
+/* IDLE GATE BYPASS (bench only): IDLE probes (pulses VIN) without waiting for a USB-C
+ * rating > 0, and the USB-C no-source guard is off. Set to 0 for normal behavior. */
+#define SKIP_IDLE_GATE 0
 
 /* LISTEN ONLY (debug): the state machine never runs, so charging and UV stay off and
  * the debug console (USART2) shows only what the retainer sends on USART1: the
@@ -31,11 +31,17 @@
  * Set to 0 for normal operation. */
 #define LISTEN_ONLY 0
 
+/* CONNECT KEEP VBUS (bench): 1 = a CHG_ERROR frame in CONNECT is logged and ignored, so
+ * VBUS stays on while the retainer's charger reports an error. Overcurrent / IMON guards
+ * and the CONNECT timeouts still apply. 0 = fail with CASE_ERR_WEARABLE (normal). */
+#define CONNECT_KEEP_VBUS 1
+
 /* Case state machine (Zephyr SMF, flat). Inputs arrive only as events (events.h)
  * on one queue; sm_run() is the single consumer and the only code that changes state. */
 
 enum case_state {
-	STATE_IDLE = 0,     /* UV off, charging off */
+	STATE_IDLE = 0,     /* UV off, charging off except a short VIN pulse every 5 s;
+			     * any valid frame -> CONNECT */
 	STATE_CONNECT,      /* charging on, waiting for the wearable's frames.
 			     * LED off until the first frame, then the wearable's Bluetooth
 			     * state (solid blue = connected, slow blue blink = not) for at

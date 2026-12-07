@@ -18,7 +18,7 @@ enum event_id {
 
 	/* states.c timers (.arg = generation, so a stale expiry from an earlier state is ignored) */
 	EVT_STATE_TIMEOUT,  /* CONNECT: no "charging" frame / Bluetooth-state hold; CLEAN: UV done; ERROR: hold done */
-	EVT_LINK_TIMEOUT,   /* CONNECT/CHARGE: no valid frame for LINK_TIMEOUT_S */
+	EVT_LINK_TIMEOUT,   /* output on: no valid frame for LINK_TIMEOUT_S; IDLE: next VIN probe */
 	EVT_POLL,           /* periodic, every state: main thread reads USB-C rating + charge current */
 };
 
