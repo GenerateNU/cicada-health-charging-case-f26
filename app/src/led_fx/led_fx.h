@@ -52,3 +52,27 @@ void bounce_run(struct bounce_cfg c);   // blocking, 2 × .ms; call through boun
 float ease_linear(float u);
 float ease_in_out(float u);
 float ease_spring(float u);
+
+/* ---- 6. Case status patterns (non-blocking) ------------------------------------------ */
+
+/* One row of the pattern table per case state; CHARGE has one row per battery level
+ * (LED_PAT_CHARGE_0 + enum batt_level). Colors and blink rates live in led_fx.c. */
+enum led_pattern {
+	LED_PAT_OFF = 0,        /* IDLE, and CONNECT until the first valid frame */
+	LED_PAT_CONNECTED,      /* CONNECT, wearable Bluetooth connected: solid blue */
+	LED_PAT_BLE_DISCONNECTED, /* CONNECT, wearable Bluetooth not connected: slow blue blink */
+	LED_PAT_CHARGE_0,       /* CHARGE, < 25 % */
+	LED_PAT_CHARGE_25,
+	LED_PAT_CHARGE_50,
+	LED_PAT_CHARGE_75,
+	LED_PAT_CHARGE_100,
+	LED_PAT_CLEANING,       /* CLEAN */
+	LED_PAT_READY,          /* DONE */
+	LED_PAT_ERROR,          /* ERROR */
+	LED_PAT_COUNT
+};
+
+/* Never blocks: records the pattern and wakes the LED thread (started by led_fx_init()),
+ * which draws it with the functions above: static gauge, blink, battery_charging() or
+ * bounce(). A new pattern shows at the end of the running animation cycle (<= ~3 s). */
+void led_set(enum led_pattern p);

@@ -22,9 +22,30 @@
 #define CAL_RAW2      297    /* midpoint of 291–302 */
 #define CAL_UA2       98000
 
+/* Slope in µA per raw100 count, Q10 fixed point, rounded at compile time:
+ * 93000 / 28600 = 3.2517 → 3330/1024 = 3.2520 (+0.01%). No 64-bit math, no runtime divide. */
+#define CAL_SLOPE_Q10 (((CAL_UA2 - CAL_UA1) * 1024 + (CAL_RAW2 - CAL_RAW1) * 50) / \
+		       ((CAL_RAW2 - CAL_RAW1) * 100))
+BUILD_ASSERT(409500LL * CAL_SLOPE_Q10 <= INT32_MAX, "IMON Q10 product overflows int32");
+BUILD_ASSERT(IMON_ZERO_RAW >= CAL_RAW1, "chg_imon_ua() relies on raw100 >= CAL_RAW1 * 100");
+
 static const struct adc_dt_spec imon = ADC_DT_SPEC_GET(DT_PATH(zephyr_user));
 static const struct gpio_dt_spec chg_en = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), chg_en_gpios);
 static bool chg_on;
+
+/* EFUSE_CHG_EN has no external pull-down: drive it low as soon as the GPIO driver is up
+ * (PRE_KERNEL_1, just after CONFIG_GPIO_INIT_PRIORITY), before main() and any thread, and
+ * whether or not chg_init() later succeeds. From reset until here PB0 is in analog mode
+ * (hi-Z): startup code + clock/GPIO driver init, expected well under 1 ms (scope it). */
+static int chg_en_early_off(void)
+{
+	if (gpio_is_ready_dt(&chg_en)) {
+		gpio_pin_configure_dt(&chg_en, GPIO_OUTPUT_INACTIVE);
+	}
+	return 0;
+}
+BUILD_ASSERT(CONFIG_GPIO_INIT_PRIORITY < 99, "chg_en_early_off must run after the GPIO driver");
+SYS_INIT(chg_en_early_off, PRE_KERNEL_1, UTIL_INC(CONFIG_GPIO_INIT_PRIORITY));
 
 int chg_init(void)
 {
@@ -77,6 +98,5 @@ int32_t chg_imon_ua(int32_t raw100)
 	if (!chg_on || raw100 < IMON_ZERO_RAW * 100) {   /* IMON is unpowered while off */
 		return 0;
 	}
-	return CAL_UA1 + (int64_t)(raw100 - CAL_RAW1 * 100) * (CAL_UA2 - CAL_UA1) /
-	       ((CAL_RAW2 - CAL_RAW1) * 100);
+	return CAL_UA1 + (((raw100 - CAL_RAW1 * 100) * CAL_SLOPE_Q10) >> 10);
 }
