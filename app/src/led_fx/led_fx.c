@@ -199,7 +199,10 @@ static void led_thread(void *p1, void *p2, void *p3)
 		int p = atomic_get(&led_want);
 		const struct led_pat *pat = &pats[p];
 
-		on = (p != shown) ? true : !on;     /* a new pattern starts in the "on" phase */
+		/* A new pattern starts in the "on" phase; only blinking ones alternate. Solid must
+		 * stay on: a led_set() during an animation leaves led_wake given, so the wait
+		 * below returns at once and this loop runs again with the same pattern. */
+		on = (p != shown || !pat->blink_ms) ? true : !on;
 		shown = p;
 
 		switch (pat->anim) {
