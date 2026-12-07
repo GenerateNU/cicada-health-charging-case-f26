@@ -26,6 +26,7 @@
 		usb-flt-gpios = <&gpioa 4 GPIO_ACTIVE_HIGH>; // PIN 9, USB_FLT_N (0V = fault)
 		chg-en-gpios = <&gpiob 0 GPIO_ACTIVE_HIGH>; // PIN 15, EFUSE_CHG_EN (0V = disabled)
 		chg-flt-gpios = <&gpiob 3 (GPIO_ACTIVE_HIGH | GPIO_PULL_UP)>; // PIN 20, EFUSE_CHG_FLT (0V = fault)
+		uv-pwm-gpios = <&gpioa 11 GPIO_ACTIVE_HIGH>; // PA11, UV_PWM -> TPS92360 CTRL (high = UV on)
 		/* CHG_IMON must stay first: chg_pins reads entry 0 */
 		io-channels = <&adc1 16>, <&adc1 5>, <&adc1 6>;  // PA12 CHG_IMON (pin 17), PA5 CC1 (12), PA6 CC2 (13)
 		io-channel-names = "imon", "cc1", "cc2";

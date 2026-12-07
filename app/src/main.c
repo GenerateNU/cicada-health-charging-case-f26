@@ -3,6 +3,7 @@
 #include "chg_pins/chg_pins.h"
 #include "lid_sense/lid_sense.h"
 #include "usbc_sense/usbc_sense.h"
+#include "uv_led/uv_led.h"
 
 /* Bench test: toggle the charge output each second and print CHG_IMON in both states.
  * Expect raw ~1–2 / 0 mA while off, and the load current while on. LEDs stay off,
@@ -104,9 +105,20 @@ int main(void)
 	}
 	printk("USB-C max current: %d mA\n", usbc_max_ma());
 
+	if(uv_init()){
+		printk("UV LED not ready\n");
+		return 0;
+	}
+	printk("uv_set: %d\n", uv_set(true));   /* 0 = on, -13 = refused (lid open) */
 
 	/* pick one */
 	// test_charge();
 	// test_leds();
+
+	/* debug heartbeat: if t resets to 0 (and "uv_set" prints again), the MCU rebooted */
+	while (1) {
+		printk("alive t=%lld ms\n", k_uptime_get());
+		k_msleep(250);
+	}
 	return 0;
 }

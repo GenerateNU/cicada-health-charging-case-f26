@@ -9,4 +9,5 @@ target_sources(app PRIVATE  src/main.c
                             src/led_fx/led_fx.c
                             src/chg_pins/chg_pins.c
                             src/lid_sense/lid_sense.c
-                            src/usbc_sense/usbc_sense.c)
+                            src/usbc_sense/usbc_sense.c
+                            src/uv_led/uv_led.c)
