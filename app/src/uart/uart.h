@@ -9,7 +9,7 @@
 *
 * Frame (7 bytes, retainer -> case):
 *   [0] CASE_LINK_SYNC
-*   [1] CASE_LINK_VERSION
+*   [1] version   (ignored: any value accepted; still covered by the CRC)
 *   [2] battery   (enum batt_level)
 *   [3] charge    (enum charge_state)
 *   [4] ble       (enum ble_state)
@@ -18,7 +18,6 @@
 */
 
 #define CASE_LINK_SYNC      0xA5
-#define CASE_LINK_VERSION   0x01
 #define CASE_LINK_FRAME_LEN 7
 
 enum batt_level {
@@ -38,6 +37,7 @@ enum charge_state {
 
 enum ble_state {
     BLE_OFF = 0,
+    BLE_INIT,
     BLE_ADVERTISING,
     BLE_CONNECTED,
     BLE_TRANSFERRING,

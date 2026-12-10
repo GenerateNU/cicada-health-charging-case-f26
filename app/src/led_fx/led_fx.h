@@ -60,10 +60,10 @@ int32_t ease_spring(int32_t u);
 /* One row of the pattern table per case state; CHARGE has one row per battery level
  * (LED_PAT_CHARGE_0 + enum batt_level). Colors and blink rates live in led_fx.c. */
 enum led_pattern {
-	LED_PAT_OFF = 0,        /* IDLE, and CONNECT until the first valid frame */
-	LED_PAT_CONNECTED,      /* CONNECT, wearable Bluetooth connected: solid blue */
-	LED_PAT_BLE_DISCONNECTED, /* CONNECT, wearable Bluetooth not connected: slow blue blink */
-	LED_PAT_CHARGE_0,       /* CHARGE, < 25 % */
+	LED_PAT_OFF = 0,        /* nothing lit (boot, before the first state) */
+	LED_PAT_CONNECTED,      /* SYNC, ble connected / transfer complete: solid blue */
+	LED_PAT_BLE_INIT,       /* SYNC, ble off / init / unknown: slow blue blink */
+	LED_PAT_CHARGE_0,       /* DOCKED/CHARGE, < 25 % */
 	LED_PAT_CHARGE_25,
 	LED_PAT_CHARGE_50,
 	LED_PAT_CHARGE_75,
@@ -71,6 +71,9 @@ enum led_pattern {
 	LED_PAT_CLEANING,       /* CLEAN */
 	LED_PAT_READY,          /* DONE */
 	LED_PAT_ERROR,          /* ERROR */
+	LED_PAT_BLE_ADVERTISING, /* SYNC, ble advertising: fast blue blink */
+	LED_PAT_BLE_TRANSFERRING, /* SYNC, ble transferring: blue bounce */
+	LED_PAT_IDLE,           /* IDLE: white bounce */
 	LED_PAT_COUNT
 };
 

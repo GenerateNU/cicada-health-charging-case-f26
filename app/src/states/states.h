@@ -16,14 +16,16 @@
  */
 #define SKIP_CLEAN 1
 
-/* CONNECT BYPASS: every transition to CONNECT goes straight to CHARGE, so there is no
- * Bluetooth-state LED and no BLUE_HOLD_MS wait. CHARGE still needs frames: no valid
- * frame for LINK_TIMEOUT_S -> CASE_ERR_LINK_TIMEOUT. Set to 0 to bring CONNECT back. */
-#define SKIP_CONNECT 0
-
 /* IDLE GATE BYPASS (bench only): IDLE probes (pulses VIN) without waiting for a USB-C
  * rating > 0, and the USB-C no-source guard is off. Set to 0 for normal behavior. */
 #define SKIP_IDLE_GATE 0
+
+/* IDLE VIN ON (bench): IDLE holds VIN (5 V on J5) on instead of pulsing it every
+ * PROBE_PERIOD_MS, with the source + current guards running like the other VBUS-on
+ * states. Still needs a USB-C rating > 0 unless SKIP_IDLE_GATE. After an ERROR hold
+ * (block_reconnect) IDLE goes back to pulsing until the retainer is gone, so a fault
+ * doesn't get its 5 V straight back. Set to 0 for the normal VIN probe. */
+#define IDLE_VIN_ON 1
 
 /* LISTEN ONLY (debug): the state machine never runs, so charging and UV stay off and
  * the debug console (USART2) shows only what the retainer sends on USART1: the
@@ -31,39 +33,48 @@
  * Set to 0 for normal operation. */
 #define LISTEN_ONLY 0
 
-/* CONNECT KEEP VBUS (bench): 1 = a CHG_ERROR frame in CONNECT is logged and ignored, so
- * VBUS stays on while the retainer's charger reports an error. Overcurrent / IMON guards
- * and the CONNECT timeouts still apply. 0 = fail with CASE_ERR_WEARABLE (normal). */
-#define CONNECT_KEEP_VBUS 1
+/* CHG PULSE (bench): the state machine never runs. VIN (5 V on J5) is on for
+ * CHG_PULSE_ON_MS, off for CHG_PULSE_OFF_MS, forever, with no source or current guard
+ * (only the eFuse's own limit). Retainer frames are logged as in LISTEN_ONLY. For
+ * power-cycling a potted retainer (restarts its charger). LISTEN_ONLY wins if both
+ * are set. Set to 0 for normal operation. */
+#define CHG_PULSE 0
+#define CHG_PULSE_ON_MS  2000
+#define CHG_PULSE_OFF_MS 1000
+#define CHG_PULSE_IMON_MS 100   /* IMON print period while on */
+
+/* CHG HOLD (bench): like CHG_PULSE, but VIN stays on and IMON prints every
+ * CHG_HOLD_IMON_MS (0 = back to back, each read takes tens of ms). For trickle-charging a flat retainer overnight and watching the
+ * current trend. No guards. CHG_PULSE wins if both are set. Set to 0 for normal. */
+#define CHG_HOLD 0
+#define CHG_HOLD_IMON_MS 0
 
 /* Case state machine (Zephyr SMF, flat). Inputs arrive only as events (events.h)
  * on one queue; sm_run() is the single consumer and the only code that changes state. */
 
 enum case_state {
-	STATE_IDLE = 0,     /* UV off, charging off except a short VIN pulse every 5 s;
-			     * any valid frame -> CONNECT */
-	STATE_CONNECT,      /* charging on, waiting for the wearable's frames.
-			     * LED off until the first frame, then the wearable's Bluetooth
-			     * state (solid blue = connected, slow blue blink = not) for at
-			     * least BLUE_HOLD_MS before CHARGE/CLEAN */
-	STATE_CHARGE,       /* wearable charging; LED shows battery level (orange gauge) */
-	STATE_CLEAN,        /* charged; charging stays on, UV on while lid closed */
-	STATE_DONE,         /* charged + cleaned; "ready" */
-	STATE_ERROR,        /* UV and charging off; red */
+	STATE_IDLE = 0,     /* UV off, charging off except a short VIN pulse every 5 s, white bounce;
+			     * any valid frame -> DOCKED */
+	STATE_DOCKED,       /* VBUS on, orange gauge; ble init..transferring -> SYNC, transfer
+			     * complete or ble off for 30 s -> CHARGE */
+	STATE_SYNC,         /* VBUS on, LED follows ble; upload done/failed or 5 min -> CHARGE */
+	STATE_CHARGE,       /* VBUS on, orange gauge; full -> CLEAN */
+	STATE_CLEAN,        /* charged; VBUS on, UV on while lid closed (skipped: SKIP_CLEAN) */
+	STATE_DONE,         /* VBUS on, green; no frame for 15 s -> IDLE */
+	STATE_ERROR,        /* red; VBUS off only for the case's own power faults */
 	STATE_COUNT
 };
 
+/* Explicit values: these codes are printed and read off the console. */
 enum case_error {
 	CASE_ERR_NONE = 0,
-	CASE_ERR_LID_OPEN_DURING_UV,    /* no timeout: lid closed -> CLEAN (full UV cycle) */
-	CASE_ERR_WEARABLE,              /* overcharge / error frame */
-	CASE_ERR_CHARGE_NOT_STARTED,    /* CONNECT: frames, but never "charging" */
-	CASE_ERR_REMOVED_EARLY,         /* CHARGE: zero current + no frames (pulled out) */
-	CASE_ERR_LINK_TIMEOUT,          /* CONNECT/CHARGE: no valid frame for LINK_TIMEOUT_S */
-	CASE_ERR_OVERCURRENT,           /* output on (any state): CHG_IMON above the overcurrent limit */
-	CASE_ERR_IMON,                  /* output on (any state): CHG_IMON ADC read failing */
-	CASE_ERR_NO_SOURCE,             /* CONNECT/CHARGE/CLEAN: USB-C reads 0 / -EIO (bad cable/source) */
-	CASE_ERR_INIT,                  /* boot: hw/chg/usbc (and lid if !SKIP_CLEAN) init failed; latched until reset */
+	CASE_ERR_LID_OPEN_DURING_UV = 1, /* no timeout: lid closed -> CLEAN (full UV cycle) */
+	CASE_ERR_WEARABLE = 2,          /* CHG_ERROR frame (or ERR_PMIC); VBUS stays on */
+	CASE_ERR_LINK_TIMEOUT = 5,      /* DOCKED/SYNC: pulled out (no frame for PULLOUT_S) */
+	CASE_ERR_OVERCURRENT = 6,       /* VBUS on: CHG_IMON above the overcurrent limit */
+	CASE_ERR_IMON = 7,              /* VBUS on: CHG_IMON ADC read failing */
+	CASE_ERR_NO_SOURCE = 8,         /* VBUS on: USB-C reads 0 / -EIO (bad cable/source) */
+	CASE_ERR_INIT = 9,              /* boot: hw/chg/usbc (and lid if !SKIP_CLEAN) init failed; latched until reset */
 };
 
 /* Runs the state machine forever on the calling thread. init_ok = false starts in

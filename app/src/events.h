@@ -17,8 +17,8 @@ enum event_id {
 	EVT_FRAME,
 
 	/* states.c timers (.arg = generation, so a stale expiry from an earlier state is ignored) */
-	EVT_STATE_TIMEOUT,  /* CONNECT: no "charging" frame / Bluetooth-state hold; CLEAN: UV done; ERROR: hold done */
-	EVT_LINK_TIMEOUT,   /* output on: no valid frame for LINK_TIMEOUT_S; IDLE: next VIN probe */
+	EVT_STATE_TIMEOUT,  /* IDLE: pulse end; DOCKED: ble wait; SYNC: timeout; CLEAN: UV done; ERROR: hold done */
+	EVT_LINK_TIMEOUT,   /* VBUS on: no valid frame (pulled out); IDLE: next VIN probe */
 	EVT_POLL,           /* periodic, every state: main thread reads USB-C rating + charge current */
 };
 
@@ -28,6 +28,7 @@ struct event {
 	uint8_t chg;    /* EVT_FRAME only */
 	uint8_t batt;   /* EVT_FRAME only */
 	uint8_t ble;    /* EVT_FRAME only */
+	uint8_t err;    /* EVT_FRAME only: ERR_* bits */
 };
 
 /* Safe from ISRs. Never blocks: returns -ENOMSG (and logs) if the queue is full. */

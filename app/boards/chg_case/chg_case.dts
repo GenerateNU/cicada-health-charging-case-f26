@@ -82,8 +82,11 @@
 	status = "okay";
 };
 
+/* LSE (32.768 kHz crystal) off: nothing uses it (RTC/LPTIM disabled, SYSCLK = HSI PLL), and
+ * clock init spins on LSERDY at boot, so a crystal that doesn't start from cold hangs the
+ * board before main(). It survives resets while powered, which hid that behind the ST-Link. */
 &clk_lse {
-	status = "okay";
+	status = "disabled";
 };
 
 &pll {

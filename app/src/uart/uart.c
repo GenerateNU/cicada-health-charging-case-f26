@@ -20,7 +20,7 @@
  * (valid or not, with the reason), and bytes dropped on a full ring buffer.
  * 0 = quiet. Adds console traffic on every frame. */
 #define UART_DEBUG        1
-#define UART_LOG          (UART_DEBUG || LISTEN_ONLY)   /* LISTEN_ONLY: states.h */
+#define UART_LOG          (UART_DEBUG || LISTEN_ONLY || CHG_PULSE || CHG_HOLD)   /* both: states.h */
 
 #define RX_RING_SIZE      32    /* > 4 frames; the thread drains it well within one frame time */
 #define UART_STACK_SIZE   (UART_LOG ? 768 : 512)    /* printk needs the extra room */
@@ -63,9 +63,6 @@ static void uart_isr(const struct device *dev, void *user_data)
 /* frame[] holds CASE_LINK_FRAME_LEN bytes starting with SYNC. 0 = valid. */
 static int frame_check(void)
 {
-	if (frame[1] != CASE_LINK_VERSION) {
-		return -ENOTSUP;                    /* retainer firmware mismatch */
-	}
 	if ((uint8_t)crc16_ccitt(0xFF, &frame[1], 5) != frame[6]) {
 		return -EBADMSG;
 	}
@@ -77,7 +74,7 @@ static int frame_check(void)
 
 #if UART_LOG
 static const char *const chg_names[] = { "not charging", "charging", "full", "error" };
-static const char *const ble_names[] = { "off", "advertising", "connected", "transferring",
+static const char *const ble_names[] = { "off", "init", "advertising", "connected", "transferring",
 					 "transfer complete" };
 
 static void debug_rx(const uint8_t *b, uint32_t n)
@@ -96,8 +93,8 @@ static void debug_rx(const uint8_t *b, uint32_t n)
 /* frame[] is complete; ret = frame_check() */
 static void debug_frame(int ret)
 {
-	static const char *const why[] = { "ok", "bad version", "bad CRC", "value out of range" };
-	int w = ret == 0 ? 0 : ret == -ENOTSUP ? 1 : ret == -EBADMSG ? 2 : 3;
+	static const char *const why[] = { "ok", "bad CRC", "value out of range" };
+	int w = ret == 0 ? 0 : ret == -EBADMSG ? 1 : 2;
 
 	printk("UART FRAME %s: ver %u batt %u%% chg %u (%s) ble %u (%s) err 0x%02x crc %02x\n",
 	       why[w], frame[1], frame[2] * 25, frame[3],
@@ -116,7 +113,8 @@ static void frame_emit(void)
 		.id = EVT_FRAME,
 		.batt = frame[2],
 		.chg = (frame[5] & ERR_PMIC) ? CHG_ERROR : frame[3],
-		.ble = frame[4],    /* not range-checked: an unknown value just reads as "not connected" */
+		.ble = frame[4],    /* not range-checked: an unknown value reads as BLE_INIT in SYNC */
+		.err = frame[5],
 	};
 	event_post_full(&e);
 }
@@ -190,7 +188,7 @@ int case_uart_init(void)
 	while (uart_fifo_read(uart, &dummy, 1) == 1) {
 		/* drop whatever arrived before init */
 	}
-	/* Always on: frames outside CONNECT/CHARGE/CLEAN are ignored by the state machine */
+	/* Always on: frames are presence (IDLE) and status (every docked state) */
 	uart_irq_rx_enable(uart);
 	return 0;
 }

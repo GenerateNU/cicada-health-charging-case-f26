@@ -3,21 +3,24 @@
  *
  * Safety: UV off happens in CLEAN exit, ERROR/IDLE entry, and directly in the
  * lid ISR (lid_sense.c) so it never waits on this queue. Charging (chg_pins) is on from
- * CONNECT until the retainer is removed: CONNECT/CHARGE/CLEAN/DONE entry turns it on,
- * IDLE entry turns it off, and ERROR keeps it on only for faults that are not about
- * power (err_keeps_output). Every state with it on runs the source + current guards on
+ * DOCKED until the retainer is removed: DOCKED/SYNC/CHARGE/CLEAN/DONE entry turns it on,
+ * IDLE entry turns it off, and ERROR keeps it on except for the case's own power faults
+ * (err_keeps_output). Every state with it on runs the source + current guards on
  * EVT_POLL, ERROR included.
+ *
+ * Flow: IDLE -frame-> DOCKED -ble init..transferring-> SYNC -upload done/failed/5 min->
+ * CHARGE -full-> CLEAN (SKIP_CLEAN) -> DONE. DOCKED with ble off for 30 s -> CHARGE.
  *
  * Presence: there is no presence pin. The retainer is "there" while valid UART frames
  * arrive (USART1 RX is always on). IDLE pulses VIN for PROBE_ON_MS every PROBE_PERIOD_MS
- * so a retainer that only talks on power reports in; any frame in IDLE -> CONNECT. With
- * the output on outside CONNECT/CHARGE (CLEAN, DONE, ERROR keeping it), no frame for
- * LINK_TIMEOUT_S means it was removed -> IDLE.
+ * so a retainer that only talks on power reports in; any frame in IDLE -> DOCKED. No
+ * frame for PULLOUT_S: DOCKED/SYNC -> ERROR, CHARGE -> IDLE; DONE_PULLOUT_S: CLEAN/DONE
+ * -> IDLE. IDLE_VIN_ON (states.h) holds VIN on in IDLE instead of pulsing it.
  *
  * Two timers, each tagged with a generation so an expiry already queued from
  * an earlier state is ignored:
- *   state_timer: IDLE VIN pulse end, CONNECT charge-not-started / Bluetooth-state hold,
- *                CLEAN UV time, ERROR hold
+ *   state_timer: IDLE VIN pulse end, DOCKED ble wait, SYNC timeout, CLEAN UV time,
+ *                ERROR hold
  *   link_timer:  every state with the output on, restarted on every valid frame;
  *                IDLE: PROBE_PERIOD_MS between VIN probes
  * plus poll_timer (periodic, every state, never stopped): each EVT_POLL makes the main
@@ -38,12 +41,13 @@
 
 /* ---- Tunables: timing, poll interval, current thresholds ---------------------------- */
 
-#define CONNECT_TIMEOUT_S   60      /* CONNECT: valid frames but no "charging" */
-#define LINK_TIMEOUT_S      90      /* CONNECT/CHARGE: no valid frame at all */
-#define BLUE_HOLD_MS        2000    /* CONNECT: Bluetooth state (blue) shows at least this
-				     * long from the first frame before CHARGE/CLEAN */
+#define DOCK_BLE_WAIT_S     30      /* DOCKED: ble stays off this long -> CHARGE */
+#define RECENT_FRAME_MS     10000   /* DOCKED: ...only if a frame came this recently */
+#define SYNC_TIMEOUT_S      300     /* SYNC: upload not done -> CHARGE anyway */
+#define PULLOUT_S           30      /* DOCKED/SYNC (-> ERROR), CHARGE (-> IDLE): no frame */
+#define DONE_PULLOUT_S      15      /* CLEAN/DONE/lid ERROR: no frame -> removed -> IDLE */
 #define UV_CLEAN_TIME_S     120
-#define ERROR_HOLD_S        120     /* ERROR -> IDLE; not for the lid error (see error_run) */
+#define ERROR_HOLD_S        15      /* ERROR -> IDLE; not for the lid error (see error_run) */
 
 /* IDLE presence probe: VIN (5 V on J5) on for PROBE_ON_MS every PROBE_PERIOD_MS. The
  * retainer must send a frame soon after VIN appears; RX is read the whole time, so a
@@ -53,35 +57,31 @@
 #define PROBE_ON_MS         1000
 #define PROBE_MISS          2
 
-/* Charge current (chg_imon_ua) backup checks, CONNECT/CHARGE. UART frames are the
- * primary source for charging/full/error; current only backs them up.
- * chg_imon_ua() reads 0 below ~5 mA (IMON offset floor), so "0" means no load on J5,
- * OR a wearable near the end of charge tapering below 5 mA: that is why removal also
- * needs frame silence. FRAME_SILENCE_MS must exceed the wearable's frame period. */
+/* Charge current (chg_imon_ua) guards, every state with VBUS on. UART frames are the
+ * only source for charging/full/error/presence; current only guards overcurrent. */
 #define POLL_MS             1000    /* EVT_POLL period: USB-C rating + charge current */
 #define POLL_LOG            1       /* 1: printk each poll reading (bench); 0: quiet */
-#define IMON_CONFIRM        3       /* consecutive polls: zero current, IMON read errors */
+#define IMON_CONFIRM        3       /* consecutive polls: IMON read errors */
 #define OVER_CONFIRM        2       /* consecutive polls above the overcurrent limit */
 #define I_CHG_MAX_UA        20000   /* wearable's max charge current */
-#define OVER_MARGIN_PCT     25      /* J5 also carries the wearable's system load + IMON error */
-#define I_OVER_UA           (I_CHG_MAX_UA * (100 + OVER_MARGIN_PCT) / 100)  /* 25 mA */
+#define OVER_MARGIN_PCT     50      /* J5 also carries the wearable's system load + IMON error */
+#define I_OVER_UA           (I_CHG_MAX_UA * (100 + OVER_MARGIN_PCT) / 100)  /* 30 mA */
 #define SRC_BUDGET_PCT      80      /* overcurrent limit also capped at this % of the USB-C
 				     * rating, only when usbc_ma > 0 (board draws the rest) */
-#define FRAME_SILENCE_MS    3000    /* CHARGE: no frame for this long + zero current -> removed */
 
 /* USB-C source guard. The case has no battery, so a pulled cable just powers it down;
  * usbc_max_ma() <= 0 with power still present means a CC-less/bad cable or a bad source.
- * IDLE never leaves without a source; CONNECT/CHARGE/CLEAN fail after SRC_CONFIRM polls
+ * IDLE never probes without a source; states with VBUS on fail after SRC_CONFIRM polls
  * in a row of 0 or -EIO. */
 #define SRC_CONFIRM         3
 
-/* DEBUG: 1 = trace every CONNECT function call (entry, each event, guards, Bluetooth LED,
- * advance/hold, timeouts, exit) as "[uptime ms] CONN ...". 0 = quiet. */
-#define CONNECT_DEBUG       1
+/* DEBUG: 1 = trace DOCKED/SYNC (each event, frame fields, why it left) as
+ * "[uptime ms] SM ...". 0 = quiet. */
+#define SYNC_DEBUG          1
 
-#define CTRACE(fmt, ...) do { \
-	if (CONNECT_DEBUG) { \
-		printk("[%u] CONN " fmt "\n", k_uptime_get_32(), ##__VA_ARGS__); \
+#define STRACE(fmt, ...) do { \
+	if (SYNC_DEBUG) { \
+		printk("[%u] SM " fmt "\n", k_uptime_get_32(), ##__VA_ARGS__); \
 	} \
 } while (0)
 
@@ -148,7 +148,7 @@ static void timers_stop(void)
 static const struct smf_state states[STATE_COUNT];
 
 static const char *const names[STATE_COUNT] = {
-	"IDLE", "CONNECT", "CHARGE", "CLEAN", "DONE", "ERROR",
+	"IDLE", "DOCKED", "SYNC", "CHARGE", "CLEAN", "DONE", "ERROR",
 };
 
 static struct {
@@ -158,12 +158,8 @@ static struct {
 	enum case_state next;               /* set by go() before exit runs, for exit actions */
 	enum case_error err;
 	uint8_t batt;                       /* last enum batt_level from a frame */
-	bool got_frame;                     /* CONNECT: a valid frame has arrived (Bluetooth state known) */
-	int64_t first_frame_at;             /* CONNECT: k_uptime_get() of the first frame, for BLUE_HOLD_MS */
-	const struct smf_state *pending;    /* CONNECT: next state, waiting out BLUE_HOLD_MS */
 	bool uv_on;
-	uint8_t n_zero, n_over, n_err;      /* CONNECT/CHARGE: consecutive polls in each band */
-	uint8_t n_src;                      /* CONNECT/CHARGE/CLEAN: consecutive polls, no source */
+	uint8_t n_over, n_err, n_src;       /* VBUS on: consecutive polls in each band */
 	uint32_t last_frame_ms;             /* k_uptime_get_32() of the last valid frame */
 	bool heard;                         /* IDLE: a frame arrived since the last probe */
 	uint8_t n_miss;                     /* IDLE: silent probes in a row */
@@ -172,18 +168,13 @@ static struct {
 	int32_t imon_ua;                    /* last EVT_POLL: charge current, 0 while off, <0 err */
 } sm;
 
-/* SKIP_CLEAN, SKIP_CONNECT and SKIP_IDLE_GATE are in states.h (main.c uses SKIP_CLEAN too). */
+/* SKIP_CLEAN and SKIP_IDLE_GATE are in states.h (main.c uses SKIP_CLEAN too). */
 
 static void go(enum case_state next)
 {
 	if (SKIP_CLEAN && next == STATE_CLEAN) {
 		printk("State: CLEAN skipped (UV disabled)\n");
 		next = STATE_DONE;
-	}
-	if (SKIP_CONNECT && next == STATE_CONNECT) {
-		printk("State: CONNECT skipped\n");
-		sm.batt = BATT_LEVEL_0;     /* CONNECT entry would have reset it */
-		next = STATE_CHARGE;
 	}
 	printk("State: %s -> %s\n", names[sm.cur], names[next]);
 	sm.next = next;
@@ -196,11 +187,12 @@ static void fail(enum case_error err)
 	go(STATE_ERROR);
 }
 
-/* ERROR keeps the charge output on only for faults that are not about power: the lid
- * (UV only) and a lost link. Cutting it would look like a removal to the retainer. */
+/* ERROR keeps the charge output on except for the case's own power faults (overcurrent,
+ * IMON, no source): cutting it looks like an undock to the retainer. */
 static bool err_keeps_output(enum case_error err)
 {
-	return err == CASE_ERR_LID_OPEN_DURING_UV || err == CASE_ERR_LINK_TIMEOUT;
+	return err == CASE_ERR_LID_OPEN_DURING_UV || err == CASE_ERR_LINK_TIMEOUT ||
+	       err == CASE_ERR_WEARABLE;
 }
 
 /* Battery level -> CHARGE LED row */
@@ -216,7 +208,7 @@ static bool timeout_is(uint8_t id, uint8_t gen)
 
 static void imon_start(void)
 {
-	sm.n_zero = sm.n_over = sm.n_err = sm.n_src = 0;
+	sm.n_over = sm.n_err = sm.n_src = 0;
 	sm.last_frame_ms = k_uptime_get_32();   /* entering counts as "just heard from it" */
 }
 
@@ -260,7 +252,7 @@ static int32_t over_limit_ua(void)
 	return lim;
 }
 
-/* CONNECT/CHARGE/CLEAN, on EVT_POLL: USB-C source guard. -EIO counts as no source.
+/* VBUS on, on EVT_POLL: USB-C source guard. -EIO counts as no source.
  * Returns true if the state was failed. */
 static bool src_guard(void)
 {
@@ -277,7 +269,7 @@ static bool src_guard(void)
 	return false;
 }
 
-/* CONNECT/CHARGE, on EVT_POLL: checks every state with charge on shares. Returns true if
+/* VBUS on, on EVT_POLL: current checks every state with charge on shares. Returns true if
  * the reading is unusable or the state was failed, so the caller does nothing more. */
 static bool imon_guard(void)
 {
@@ -306,7 +298,7 @@ static void idle_entry(void *o)
 	sm.cur = STATE_IDLE;
 	uv_set(false);
 	chg_set(false);
-	led_set(LED_PAT_OFF);
+	led_set(LED_PAT_IDLE);
 	sm.err = CASE_ERR_NONE;
 	sm.heard = true;            /* no earlier probe to count as a miss */
 	sm.n_miss = 0;
@@ -314,7 +306,9 @@ static void idle_entry(void *o)
 }
 
 /* IDLE, link_timer every PROBE_PERIOD_MS: score the last probe, then pulse VIN (needs a
- * USB-C source unless SKIP_IDLE_GATE). The pulse ends on the state_timer. */
+ * USB-C source unless SKIP_IDLE_GATE). The pulse ends on the state_timer. IDLE_VIN_ON
+ * and not blocked: VIN is turned on and left on instead (retried each tick if the
+ * source gate kept it off). */
 static void idle_probe(void)
 {
 	timer_start(&link_timer, &link_gen, K_MSEC(PROBE_PERIOD_MS));
@@ -324,6 +318,14 @@ static void idle_probe(void)
 	}
 	sm.heard = false;
 	if (!SKIP_IDLE_GATE && usbc_max_ma() <= 0) {
+		return;
+	}
+	if (IDLE_VIN_ON && !sm.block_reconnect) {
+		if (!chg_is_on()) {
+			printk("IDLE: VIN on (IDLE_VIN_ON)\n");
+			chg_set(true);
+			imon_start();
+		}
 		return;
 	}
 	if (POLL_LOG) {
@@ -342,12 +344,17 @@ static enum smf_state_result idle_run(void *o)
 			printk("IDLE: blocked\n");
 			break;
 		}
-		go(STATE_CONNECT);      /* VIN stays on if mid-pulse: CONNECT turns it on */
-		event_post_full(&sm.evt);   /* CONNECT handles this same frame */
+		go(STATE_DOCKED);       /* VIN stays on if mid-pulse: DOCKED turns it on */
+		event_post_full(&sm.evt);   /* DOCKED handles this same frame */
 		break;
 	case EVT_LINK_TIMEOUT:
 		if (timeout_is(EVT_LINK_TIMEOUT, link_gen)) {
 			idle_probe();
+		}
+		break;
+	case EVT_POLL:              /* IDLE_VIN_ON: VIN held on, guard it like VBUS-on states */
+		if (IDLE_VIN_ON && !sm.block_reconnect && chg_is_on()) {
+			(void)(src_guard() || imon_guard());
 		}
 		break;
 	case EVT_STATE_TIMEOUT:
@@ -359,12 +366,12 @@ static enum smf_state_result idle_run(void *o)
 	return SMF_EVENT_HANDLED;
 }
 
-/* CLEAN/DONE/ERROR with the output on: frames keep the link timer going; none for
- * LINK_TIMEOUT_S means the retainer was taken out. Returns true if it left the state. */
+/* CLEAN/DONE/lid ERROR: frames keep the link timer going; none for DONE_PULLOUT_S
+ * means the retainer was taken out. Returns true if it left the state. */
 static bool removal_check(void)
 {
 	if (sm.evt.id == EVT_FRAME) {
-		timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
+		timer_start(&link_timer, &link_gen, K_SECONDS(DONE_PULLOUT_S));
 	} else if (timeout_is(EVT_LINK_TIMEOUT, link_gen)) {
 		printk("Retainer gone\n");
 		go(STATE_IDLE);
@@ -373,116 +380,137 @@ static bool removal_check(void)
 	return false;
 }
 
-/* ---- CONNECT ----------------------------------------------------------------------- */
+/* ---- DOCKED / SYNC / CHARGE --------------------------------------------------------
+ * VBUS on from DOCKED through DONE: each entry turns it on (no blip, it already is), IDLE
+ * and ERROR entry decide again. Every valid frame restarts the pull-out timer. */
 
-static void connect_entry(void *o)
+/* EVT_FRAME in DOCKED/SYNC/CHARGE. Returns true if the frame failed the state. */
+static bool docked_frame(void)
 {
-	sm.cur = STATE_CONNECT;
-	sm.got_frame = false;
-	sm.pending = NULL;
+	timer_start(&link_timer, &link_gen, K_SECONDS(PULLOUT_S));
+	sm.batt = sm.evt.batt;
+	sm.last_frame_ms = k_uptime_get_32();
+	STRACE("frame: chg %u batt %u ble %u err 0x%02x", sm.evt.chg, sm.evt.batt, sm.evt.ble,
+	       sm.evt.err);
+	if (sm.evt.chg == CHG_ERROR) {
+		fail(CASE_ERR_WEARABLE);                /* VBUS stays on (err_keeps_output) */
+		return true;
+	}
+	return false;
+}
+
+static bool pulled_out(void)
+{
+	if (timeout_is(EVT_LINK_TIMEOUT, link_gen)) {
+		STRACE("no frame %ds: pulled out", PULLOUT_S);
+		return true;
+	}
+	return false;
+}
+
+static void docked_entry(void *o)
+{
+	sm.cur = STATE_DOCKED;
 	sm.batt = BATT_LEVEL_0;
-	led_set(LED_PAT_OFF);                       /* Bluetooth state unknown until the first frame */
 	chg_set(true);
-	timer_start(&state_timer, &state_gen, K_SECONDS(CONNECT_TIMEOUT_S));
-	timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
-	imon_start();                               /* current > 0 = seated and drawing */
-	CTRACE("entry: chg on, gen s%u l%u", state_gen, link_gen);
+	imon_start();
+	show_batt();
+	timer_start(&state_timer, &state_gen, K_SECONDS(DOCK_BLE_WAIT_S));
+	timer_start(&link_timer, &link_gen, K_SECONDS(PULLOUT_S));
 }
 
-/* CONNECT, every valid frame: LED shows the wearable's Bluetooth state, solid blue if
- * connected (a transfer implies a connection), slow blue blink otherwise. led_set() is a
- * no-op if the pattern is unchanged. The first frame starts the BLUE_HOLD_MS hold. */
-static void connect_show_ble(uint8_t ble)
-{
-	bool connected = ble == BLE_CONNECTED || ble == BLE_TRANSFERRING ||
-			 ble == BLE_TRANSFER_COMPLETE;
-
-	CTRACE("show_ble %u: %s%s", ble, connected ? "solid" : "blink",
-	       sm.got_frame ? "" : ", 1st");
-	if (!sm.got_frame) {
-		sm.got_frame = true;
-		sm.first_frame_at = k_uptime_get();
-	}
-	led_set(connected ? LED_PAT_CONNECTED : LED_PAT_BLE_DISCONNECTED);
-}
-
-/* Leave CONNECT for `next`, but only once the Bluetooth state has been visible for
- * BLUE_HOLD_MS since the first frame. Only called once got_frame is set. */
-static void connect_advance(enum case_state next)
-{
-	int64_t left = BLUE_HOLD_MS - (k_uptime_get() - sm.first_frame_at);
-
-	CTRACE("advance %s: hold %d ms", names[next], (int)left);
-	if (left <= 0) {
-		go(next);
-		return;
-	}
-	sm.pending = &states[next];
-	timer_start(&state_timer, &state_gen, K_MSEC(left));
-}
-
-static enum smf_state_result connect_run(void *o)
+static enum smf_state_result docked_run(void *o)
 {
 	/* evt: 1 LID_OPENED, 2 LID_CLOSED, 3 FRAME, 4 STATE_TIMEOUT, 5 LINK_TIMEOUT, 6 POLL */
-	CTRACE("run: evt %u arg %u, frame %d, pend %d", sm.evt.id, sm.evt.arg,
-	       sm.got_frame, sm.pending ? (int)(sm.pending - states) : -1);
+	STRACE("docked: evt %u arg %u", sm.evt.id, sm.evt.arg);
 	switch (sm.evt.id) {
 	case EVT_FRAME:
-		timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
-		sm.batt = sm.evt.batt;
-		sm.last_frame_ms = k_uptime_get_32();
-		CTRACE("frame: chg %u batt %u ble %u", sm.evt.chg, sm.evt.batt, sm.evt.ble);
-		connect_show_ble(sm.evt.ble);
-		if (sm.evt.chg == CHG_CHARGING) {
-			connect_advance(STATE_CHARGE);
-		} else if (sm.evt.chg == CHG_FULL) {
-			connect_advance(STATE_CLEAN);     /* already full: skip CHARGE */
-		} else if (sm.evt.chg == CHG_ERROR) {
-			if (CONNECT_KEEP_VBUS) {
-				CTRACE("chg err, ignored: VBUS stays on");
-			} else {
-				CTRACE("chg err -> WEARABLE");
-				fail(CASE_ERR_WEARABLE);
-			}
+		if (docked_frame()) {
+			break;
+		}
+		if (sm.evt.ble == BLE_TRANSFER_COMPLETE) {
+			go(STATE_CHARGE);                   /* upload already finished */
+		} else if (sm.evt.ble >= BLE_INIT && sm.evt.ble <= BLE_TRANSFERRING) {
+			go(STATE_SYNC);
 		} else {
-			CTRACE("not charging");
+			show_batt();
 		}
 		break;
 	case EVT_POLL:
-		CTRACE("poll: %d mA, %d uA, n %u/%u/%u", sm.usbc_ma, (int)sm.imon_ua,
-		       sm.n_src, sm.n_err, sm.n_over);
-		if (src_guard() || imon_guard()) {
-			CTRACE("guard: %s", sm.cur == STATE_CONNECT ? "imon err" : "fail");
-			break;
-		}
-		if (sm.imon_ua > 0 && sm.got_frame && !sm.pending) {
-			CTRACE("imon>0 -> CHARGE");
-			/* Above the noise floor: seated and drawing. A presence signal only: it
-			 * does not touch the LED (Bluetooth state is unknown without a frame), and
-			 * counts as "charging" only once a frame has also arrived, since UART is
-			 * the primary source for charge status. */
-			connect_advance(STATE_CHARGE);
-		}
+		(void)(src_guard() || imon_guard());
 		break;
-	case EVT_STATE_TIMEOUT:
+	case EVT_STATE_TIMEOUT:     /* ble stayed off: charge, unless it was pulled out */
 		if (timeout_is(EVT_STATE_TIMEOUT, state_gen)) {
-			if (sm.pending) {
-				CTRACE("hold done");
-				go(sm.pending - states);
+			if ((uint32_t)(k_uptime_get_32() - sm.last_frame_ms) < RECENT_FRAME_MS) {
+				STRACE("ble off %ds -> CHARGE", DOCK_BLE_WAIT_S);
+				go(STATE_CHARGE);
 			} else {
-				CTRACE("-> CHARGE_NOT_STARTED");
-				fail(CASE_ERR_CHARGE_NOT_STARTED);
+				STRACE("no recent frame: pulled out");
+				fail(CASE_ERR_LINK_TIMEOUT);
 			}
-		} else {
-			CTRACE("stale s%u", state_gen);
 		}
 		break;
 	case EVT_LINK_TIMEOUT:
-		if (timeout_is(EVT_LINK_TIMEOUT, link_gen)) {
-			CTRACE("-> LINK_TIMEOUT");
+		if (pulled_out()) {
 			fail(CASE_ERR_LINK_TIMEOUT);
+		}
+		break;
+	}
+	return SMF_EVENT_HANDLED;
+}
+
+/* SYNC LED per enum ble_state; unknown -> BLE_INIT's slow blink */
+static const uint8_t sync_led[] = {
+	[BLE_OFF]               = LED_PAT_BLE_INIT,
+	[BLE_INIT]              = LED_PAT_BLE_INIT,
+	[BLE_ADVERTISING]       = LED_PAT_BLE_ADVERTISING,
+	[BLE_CONNECTED]         = LED_PAT_CONNECTED,
+	[BLE_TRANSFERRING]      = LED_PAT_BLE_TRANSFERRING,
+	[BLE_TRANSFER_COMPLETE] = LED_PAT_CONNECTED,
+};
+
+static void sync_show(uint8_t ble)
+{
+	led_set(ble < ARRAY_SIZE(sync_led) ? sync_led[ble] : LED_PAT_BLE_INIT);
+}
+
+static void sync_entry(void *o)
+{
+	sm.cur = STATE_SYNC;
+	chg_set(true);
+	imon_start();
+	sync_show(sm.evt.ble);      /* entered from DOCKED on this frame */
+	timer_start(&state_timer, &state_gen, K_SECONDS(SYNC_TIMEOUT_S));
+	timer_start(&link_timer, &link_gen, K_SECONDS(PULLOUT_S));
+}
+
+static enum smf_state_result sync_run(void *o)
+{
+	STRACE("sync: evt %u arg %u", sm.evt.id, sm.evt.arg);
+	switch (sm.evt.id) {
+	case EVT_FRAME:
+		if (docked_frame()) {
+			break;
+		}
+		if (sm.evt.ble == BLE_TRANSFER_COMPLETE || (sm.evt.err & ERR_BLE)) {
+			STRACE("upload %s -> CHARGE", (sm.evt.err & ERR_BLE) ? "failed" : "done");
+			go(STATE_CHARGE);
 		} else {
-			CTRACE("stale l%u", link_gen);
+			sync_show(sm.evt.ble);
+		}
+		break;
+	case EVT_POLL:
+		(void)(src_guard() || imon_guard());
+		break;
+	case EVT_STATE_TIMEOUT:
+		if (timeout_is(EVT_STATE_TIMEOUT, state_gen)) {
+			STRACE("sync %ds -> CHARGE", SYNC_TIMEOUT_S);
+			go(STATE_CHARGE);
+		}
+		break;
+	case EVT_LINK_TIMEOUT:
+		if (pulled_out()) {
+			fail(CASE_ERR_LINK_TIMEOUT);
 		}
 		break;
 	}
@@ -494,70 +522,35 @@ static void timers_exit(void *o)
 	timers_stop();
 }
 
-/* CONNECT/CHARGE exit: charge output off, except toward CHARGE/CLEAN/DONE or an ERROR
- * that keeps it (an EN off/on blip would restart the eFuse soft-start and brown out the
- * retainer). IDLE/ERROR entry decide again, so this is the second line. */
-static void charging_exit(void *o)
-{
-	timers_stop();
-	if (sm.cur == STATE_CONNECT) {
-		CTRACE("exit -> %s", names[sm.next]);
-	}
-	bool keep = sm.next == STATE_CHARGE || sm.next == STATE_CLEAN || sm.next == STATE_DONE ||
-		    (sm.next == STATE_ERROR && err_keeps_output(sm.err));
-
-	if (!keep) {
-		chg_set(false);
-	}
-}
-
-/* ---- CHARGE ------------------------------------------------------------------------ */
-
 static void charge_entry(void *o)
 {
 	sm.cur = STATE_CHARGE;
-	chg_set(true);              /* already on from CONNECT; don't rely on it */
-	show_batt();
-	timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
+	chg_set(true);
 	imon_start();
+	show_batt();
+	timer_start(&link_timer, &link_gen, K_SECONDS(PULLOUT_S));
 }
 
-/* CHARGE backup checks. "Full" comes only from a CHG_FULL frame: low or zero current
- * alone is NOT full (a tapering wearable reads 0 below the ~5 mA floor). Removal is
- * zero current AND no frame for FRAME_SILENCE_MS, for IMON_CONFIRM polls in a row. */
-static void charge_imon(void)
-{
-	if (src_guard() || imon_guard()) {
-		return;
-	}
-	bool silent = (uint32_t)(k_uptime_get_32() - sm.last_frame_ms) >= FRAME_SILENCE_MS;
-
-	if (confirm(&sm.n_zero, sm.imon_ua == 0 && silent, IMON_CONFIRM)) {
-		fail(CASE_ERR_REMOVED_EARLY);           /* no current, no frames: pulled out */
-	}
-}
-
+/* "Full" comes only from a CHG_FULL frame: current alone is never full. */
 static enum smf_state_result charge_run(void *o)
 {
 	switch (sm.evt.id) {
 	case EVT_FRAME:
-		timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
-		sm.batt = sm.evt.batt;
-		sm.last_frame_ms = k_uptime_get_32();
+		if (docked_frame()) {
+			break;
+		}
 		if (sm.evt.chg == CHG_FULL) {
 			go(STATE_CLEAN);
-		} else if (sm.evt.chg == CHG_ERROR) {
-			fail(CASE_ERR_WEARABLE);
 		} else {
 			show_batt();
 		}
 		break;
 	case EVT_POLL:
-		charge_imon();
+		(void)(src_guard() || imon_guard());
 		break;
 	case EVT_LINK_TIMEOUT:
-		if (timeout_is(EVT_LINK_TIMEOUT, link_gen)) {
-			fail(CASE_ERR_LINK_TIMEOUT);
+		if (pulled_out()) {
+			go(STATE_IDLE);                     /* normal removal: no red */
 		}
 		break;
 	}
@@ -581,7 +574,7 @@ static void clean_entry(void *o)
 	sm.uv_on = false;
 	chg_set(true);              /* stays on through DONE */
 	imon_start();
-	timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
+	timer_start(&link_timer, &link_gen, K_SECONDS(DONE_PULLOUT_S));
 	led_set(LED_PAT_CLEANING);
 	uv_try_start();             /* lid open: wait for EVT_LID_CLOSED */
 }
@@ -631,7 +624,7 @@ static void done_entry(void *o)
 	sm.cur = STATE_DONE;
 	chg_set(true);              /* already on from CLEAN */
 	imon_start();
-	timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
+	timer_start(&link_timer, &link_gen, K_SECONDS(DONE_PULLOUT_S));
 	led_set(LED_PAT_READY);
 }
 
@@ -664,13 +657,14 @@ static void error_entry(void *o)
 	/* Init failure: the charge GPIO may not be ready, so don't touch it. PB0 was already
 	 * driven low at PRE_KERNEL_1 (chg_pins early-off). led_set() only sets a flag and
 	 * wakes the LED thread, so it is safe either way: red shows the failure.
-	 * Power faults (overcurrent, CHG_ERROR, charge-not-started, IMON, removed, no source)
-	 * cut the output; the lid and link errors keep it on, with the guards still running
-	 * in error_run. */
+	 * The case's own power faults (overcurrent, IMON, no source) cut the output; the others
+	 * keep it on, with the guards still running in error_run. */
 	if (sm.err != CASE_ERR_INIT) {
 		if (err_keeps_output(sm.err) && chg_is_on()) {
 			imon_start();
-			timer_start(&link_timer, &link_gen, K_SECONDS(LINK_TIMEOUT_S));
+			if (sm.err == CASE_ERR_LID_OPEN_DURING_UV) {    /* no hold: removal ends it */
+				timer_start(&link_timer, &link_gen, K_SECONDS(DONE_PULLOUT_S));
+			}
 		} else {
 			chg_set(false);
 		}
@@ -688,9 +682,9 @@ static enum smf_state_result error_run(void *o)
 	if (sm.err == CASE_ERR_INIT) {
 		return SMF_EVENT_HANDLED;
 	}
-	/* Output still on (lid/link error): the guards keep running; a trip re-enters ERROR
-	 * with the new fault (OVERCURRENT/IMON/NO_SOURCE), whose entry cuts the output. */
-	if (chg_is_on() && (removal_check() ||
+	/* Output still on: the guards keep running; a trip re-enters ERROR with the new fault
+	 * (OVERCURRENT/IMON/NO_SOURCE), whose entry cuts the output. */
+	if (chg_is_on() && ((sm.err == CASE_ERR_LID_OPEN_DURING_UV && removal_check()) ||
 			    (sm.evt.id == EVT_POLL && (src_guard() || imon_guard())))) {
 		return SMF_EVENT_HANDLED;
 	}
@@ -702,8 +696,8 @@ static enum smf_state_result error_run(void *o)
 		}
 	} else if (timeout_is(EVT_STATE_TIMEOUT, state_gen)) {
 		/* don't restart charging a retainer that just faulted until it's taken out
-		 * (IDLE clears this after PROBE_MISS silent probes). A lost link is no fault. */
-		sm.block_reconnect = !err_keeps_output(sm.err);
+		 * (IDLE clears this after PROBE_MISS silent probes) */
+		sm.block_reconnect = true;
 		go(STATE_IDLE);
 	}
 	return SMF_EVENT_HANDLED;
@@ -713,8 +707,9 @@ static enum smf_state_result error_run(void *o)
 
 static const struct smf_state states[STATE_COUNT] = {
 	[STATE_IDLE]    = SMF_CREATE_STATE(idle_entry,    idle_run,    timers_exit, NULL, NULL),
-	[STATE_CONNECT] = SMF_CREATE_STATE(connect_entry, connect_run, charging_exit, NULL, NULL),
-	[STATE_CHARGE]  = SMF_CREATE_STATE(charge_entry,  charge_run,  charging_exit, NULL, NULL),
+	[STATE_DOCKED]  = SMF_CREATE_STATE(docked_entry,  docked_run,  timers_exit, NULL, NULL),
+	[STATE_SYNC]    = SMF_CREATE_STATE(sync_entry,    sync_run,    timers_exit, NULL, NULL),
+	[STATE_CHARGE]  = SMF_CREATE_STATE(charge_entry,  charge_run,  timers_exit, NULL, NULL),
 	[STATE_CLEAN]   = SMF_CREATE_STATE(clean_entry,   clean_run,   clean_exit,  NULL, NULL),
 	[STATE_DONE]    = SMF_CREATE_STATE(done_entry,    done_run,    timers_exit, NULL, NULL),
 	[STATE_ERROR]   = SMF_CREATE_STATE(error_entry,   error_run,   timers_exit, NULL, NULL),
@@ -728,6 +723,53 @@ void sm_run(bool init_ok)
 		printk("LISTEN_ONLY: charging off, state machine off, logging retainer RX only\n");
 		while (1) {
 			k_msgq_get(&event_q, &sm.evt, K_FOREVER);
+		}
+	}
+	if (CHG_HOLD && !CHG_PULSE) {
+		printk("CHG_HOLD: state machine off, VIN held on, no guards, IMON every %d ms\n",
+		       CHG_HOLD_IMON_MS);
+		chg_set(true);
+		while (1) {
+			int64_t until = k_uptime_get() + CHG_HOLD_IMON_MS;
+			int64_t left;
+			int32_t raw100 = chg_imon_raw100();
+
+			printk("[%u] IMON raw %d.%02d uA %d\n", k_uptime_get_32(),
+			       raw100 / 100, raw100 % 100,
+			       raw100 < 0 ? raw100 : chg_imon_ua(raw100));
+			/* Drain events; K_NO_WAIT keeps the queue empty even at 0 ms. */
+			while ((left = until - k_uptime_get()) > 0 ||
+			       k_msgq_get(&event_q, &sm.evt, K_NO_WAIT) == 0) {
+				if (left > 0) {
+					(void)k_msgq_get(&event_q, &sm.evt, K_MSEC(left));
+				}
+			}
+		}
+	}
+	if (CHG_PULSE) {
+		printk("CHG_PULSE: state machine off, VIN %d ms on / %d ms off, no guards\n",
+		       CHG_PULSE_ON_MS, CHG_PULSE_OFF_MS);
+		for (bool on = true;; on = !on) {
+			chg_set(on);
+			printk("[%u] CHG_PULSE: VIN %s\n", k_uptime_get_32(), on ? "on" : "off");
+			int64_t until = k_uptime_get() + (on ? CHG_PULSE_ON_MS : CHG_PULSE_OFF_MS);
+			int64_t left;
+
+			/* While on: print IMON every CHG_PULSE_IMON_MS (raw = 1/100 ADC counts,
+			 * uA = 0 below the offset floor). Events are drained and dropped (else
+			 * every frame logs "queue full"); RX frames are still logged by uart.c. */
+			while ((left = until - k_uptime_get()) > 0) {
+				if (on) {
+					int32_t raw100 = chg_imon_raw100();
+
+					printk("[%u] IMON raw %d.%02d uA %d\n", k_uptime_get_32(),
+					       raw100 / 100, raw100 % 100,
+					       raw100 < 0 ? raw100 : chg_imon_ua(raw100));
+					left = until - k_uptime_get();
+				}
+				(void)k_msgq_get(&event_q, &sm.evt,
+						 K_MSEC(on ? MIN(left, CHG_PULSE_IMON_MS) : left));
+			}
 		}
 	}
 	if (init_ok) {
